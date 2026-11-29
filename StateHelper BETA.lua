@@ -22878,6 +22878,16 @@ function suui.parse_pen(p)
 end
 
 -- чистое название: без дублирующего кода в начале и без "(N)" в конце
+function suui.article_tip(article)
+	local parts = {tostring(article.text or '')}
+	if type(article.details) == 'string' and article.details ~= '' and article.details ~= parts[1] then
+		parts[#parts + 1] = article.details
+	end
+	if type(article.note) == 'string' and article.note ~= '' then parts[#parts + 1] = article.note end
+	if type(article.repeatRule) == 'string' then parts[#parts + 1] = article.repeatRule end
+	return table.concat(parts, '\n\n')
+end
+
 function suui.title(article)
 	local text = tostring(article.text or '')
 	local code = tostring(article.code or '')
@@ -23276,7 +23286,7 @@ win.smart_su = imgui.OnFrame(
 				for _, article in ipairs(articles) do
 					local ok = true
 					if query ~= '' then
-						local hay = suui.ulower(tostring(article.code or '') .. ' ' .. tostring(article.text or ''))
+						local hay = suui.ulower(tostring(article.code or '') .. ' ' .. tostring(article.text or '') .. ' ' .. tostring(article.note or '') .. ' ' .. tostring(article.details or ''))
 						ok = hay:find(query, 1, true) ~= nil
 					end
 					if ok then matches[#matches + 1] = article end
@@ -23400,6 +23410,8 @@ win.smart_su = imgui.OnFrame(
 								local star_txt
 								if selected_item then
 									star_txt = tostring(selected_item.stars)
+								elseif article.reference then
+									star_txt = u8'Справка'
 								elseif is_range then
 									star_txt = tostring(lo) .. '-' .. tostring(hi)
 								else
@@ -23424,8 +23436,8 @@ win.smart_su = imgui.OnFrame(
 								imgui.SetCursorPos(imgui.ImVec2(ttl_x, ap.y + 13))
 								imgui.Text(ttl_fit)
 								imgui.PopStyleColor(1)
-								if ahov and cut then
-									imgui.SetTooltip('%s', tostring(article.text or ''))
+								if ahov then
+									imgui.SetTooltip('%s', suui.article_tip(article))
 								end
 
 								-- панель выбора звёзд для диапазона
@@ -23523,6 +23535,7 @@ local tkui = {
 	init_done = false,
 	pc = setmetatable({}, {__mode = 'k'}),
 	tc = setmetatable({}, {__mode = 'k'}),
+	values = {},
 	tails = {
 		u8', нарушителю выписывается', u8' нарушителю выписывается',
 		u8', нарушитель предусматривается', u8' нарушитель предусматривается',
@@ -23541,6 +23554,7 @@ function tkui.reset()
 	tkui.last_total = 0
 	tkui.load_check = 0
 	tkui.init_done = false
+	tkui.values = {}
 end
 
 -- ---------- суммы ----------------------------------------------------------------
@@ -23598,6 +23612,14 @@ end
 -- разбор поля penalty (если пусто, берём сумму из скобок в конце текста)
 function tkui.parse_pen(p, text)
 	local s = tostring(p or '')
+	local low, high = s:match('^%s*([%d%.,]+)%s*%-%s*([%d%.,]+)%s*$')
+	if low and high then
+		low, high = tkui.digits(low), tkui.digits(high)
+		if low and high and low > 0 and high > 0 then
+			if low > high then low, high = high, low end
+			return {kind = low == high and 'fixed' or 'range', min = low, max = high, amounts = {low, high}}
+		end
+	end
 	local amounts = {}
 	for part in s:gmatch('[^|;/]+') do
 		local n = tkui.digits(part)
@@ -23632,7 +23654,21 @@ end
 function tkui.pen_of(article)
 	local pen = tkui.pc[article]
 	if not pen then
-		pen = tkui.parse_pen(article.penalty, article.text)
+		if article.customAmount == true then
+			pen = {kind = 'custom', min = 1, max = 2147483647, amounts = {}}
+		else
+			pen = tkui.parse_pen(article.penalty, article.text)
+			if type(article.range) == 'table' and not article.upto then
+				local low, high = tonumber(article.range[1]), tonumber(article.range[2])
+				if low and high and low >= 1 and high >= low then
+					pen = {kind = low == high and 'fixed' or 'range', min = low, max = high, amounts = {low, high}}
+				end
+			end
+			local base = tonumber(article.repeatBase)
+			if base and base > 0 and pen.kind == 'fixed' and base == pen.max then
+				pen = {kind = 'choice', min = base, max = base * 2, amounts = {base, base * 2}, repeated = true}
+			end
+		end
 		tkui.pc[article] = pen
 	end
 	return pen
@@ -23663,6 +23699,80 @@ function tkui.title(article)
 	return t
 end
 
+function tkui.valid_amount(pen, amount)
+	if type(amount) ~= 'number' or amount ~= amount or amount < 1 or amount > 2147483647 or amount ~= math.floor(amount) then return false end
+	if pen.kind == 'choice' then
+		for _, value in ipairs(pen.amounts) do if amount == value then return true end end
+		return false
+	elseif pen.kind == 'fixed' then
+		return amount == pen.max
+	elseif pen.kind == 'range' or pen.kind == 'upto' or pen.kind == 'custom' then
+		return amount >= (pen.min or 1) and amount <= pen.max
+	end
+	return false
+end
+
+-- Keep the compact row; amount editing is confined to its existing picker panel.
+function tkui.draw_picker(article, key, pen, selected, x, y, width)
+	if pen.kind == 'choice' then
+		local bx = x
+		for _, value in ipairs(pen.amounts) do
+			imgui.SetCursorPos(imgui.ImVec2(bx, y))
+			local label = (pen.repeated and value == pen.max) and ('x2 ' .. tkui.short(value)) or tkui.short(value)
+			if imgui.Button(u8(label .. '##tk_choice_' .. key .. '_' .. value), imgui.ImVec2(86, 28)) then
+				tkui.set_sel(key, article, value)
+				tkui.picker = nil
+			end
+			if imgui.IsItemHovered() and pen.repeated and value == pen.max then
+				imgui.SetTooltip('%s', tostring(article.repeatRule or ''))
+			end
+			bx = bx + 92
+		end
+		if selected then
+			imgui.SetCursorPos(imgui.ImVec2(bx, y))
+			if imgui.Button(u8'Убрать##tk_choice_remove_' .. key, imgui.ImVec2(70, 28)) then
+				tkui.remove_sel(key)
+				tkui.picker = nil
+			end
+		end
+		return
+	end
+	local value = tkui.values[key]
+	if not value then
+		value = new.int(selected and selected.amount or pen.min or (pen.kind == 'custom' and 1 or pen.max))
+		tkui.values[key] = value
+	end
+	local right = x + width
+	imgui.SetCursorPos(imgui.ImVec2(x, y))
+	imgui.PushItemWidth(128)
+	imgui.InputInt('##tk_amount_' .. key, value, 0, 0)
+	imgui.PopItemWidth()
+	if pen.kind ~= 'custom' then
+		imgui.SetCursorPos(imgui.ImVec2(x + 138, y))
+		imgui.PushItemWidth(math.max(40, width - 304))
+		imgui.SliderInt('##tk_range_' .. key, value, pen.min or 1, pen.max, '%d $')
+		imgui.PopItemWidth()
+	else
+		suui.mtext(x + 138, y + 5, 'Сумма отмывания')
+	end
+	imgui.SetCursorPos(imgui.ImVec2(right - 156, y))
+	if imgui.Button(u8'Выбрать##tk_apply_' .. key, imgui.ImVec2(78, 28)) then
+		if tkui.valid_amount(pen, value[0]) then
+			tkui.set_sel(key, article, value[0])
+			tkui.picker = nil
+		else
+			suui.notify('Укажите целую сумму в допустимом диапазоне.')
+		end
+	end
+	if selected then
+		imgui.SetCursorPos(imgui.ImVec2(right - 70, y))
+		if imgui.Button(u8'Убрать##tk_remove_' .. key, imgui.ImVec2(70, 28)) then
+			tkui.remove_sel(key)
+			tkui.picker = nil
+		end
+	end
+end
+
 -- ---------- выбор статей ---------------------------------------------------------
 function tkui.find_sel(key)
 	for i, s in ipairs(smartTicketState.selected) do
@@ -23680,7 +23790,7 @@ function tkui.recalc()
 end
 
 function tkui.set_sel(key, article, amount)
-	if not amount or amount < 1 then return end
+	if not tkui.valid_amount(tkui.pen_of(article), amount) then return end
 	local s = tkui.find_sel(key)
 	if s then
 		s.amount = amount
@@ -23976,7 +24086,7 @@ win.smart_ticket = imgui.OnFrame(
 				for n, article in ipairs(articles) do
 					local ok = true
 					if query ~= '' then
-						local hay = suui.ulower(tostring(article.code or '') .. ' ' .. tostring(article.text or ''))
+						local hay = suui.ulower(tostring(article.code or '') .. ' ' .. tostring(article.text or '') .. ' ' .. tostring(article.note or '') .. ' ' .. tostring(article.details or ''))
 						ok = hay:find(query, 1, true) ~= nil
 					end
 					if ok then matches[#matches + 1] = {a = article, key = index .. ':' .. n} end
@@ -24043,7 +24153,7 @@ win.smart_ticket = imgui.OnFrame(
 							local article, key = m.a, m.key
 							local code = tostring(article.code or '')
 							local pen = tkui.pen_of(article)
-							local has_panel = pen.kind == 'upto' or pen.kind == 'choice'
+							local has_panel = pen.kind == 'upto' or pen.kind == 'choice' or pen.kind == 'range' or pen.kind == 'custom'
 							local selected_item = tkui.find_sel(key)
 							local sk = suui.approach(tkui.selv, key, selected_item and 1 or 0, 8)
 							local picker = (tkui.picker == key)
@@ -24104,8 +24214,14 @@ win.smart_ticket = imgui.OnFrame(
 									pill_txt = tkui.fmt(selected_item.amount)
 								elseif pen.kind == 'fixed' then
 									pill_txt = tkui.fmt(pen.max)
+								elseif pen.kind == 'range' then
+									pill_txt = 'от ' .. tkui.short(pen.min) .. ' до ' .. tkui.short(pen.max) .. '$'
+								elseif pen.kind == 'custom' then
+									pill_txt = 'сумма отмывания'
 								elseif pen.kind == 'upto' then
 									pill_txt = 'до ' .. tkui.short(pen.max) .. '$'
+								elseif pen.repeated then
+									pill_txt = tkui.short(pen.min) .. '$ / x2'
 								elseif pen.kind == 'choice' then
 									pill_txt = tkui.short(pen.amounts[1]) .. ' | ' .. tkui.short(pen.amounts[#pen.amounts]) .. '$'
 								else
@@ -24131,52 +24247,13 @@ win.smart_ticket = imgui.OnFrame(
 								imgui.SetCursorPos(imgui.ImVec2(ttl_x, ap.y + 13))
 								imgui.Text(ttl_fit)
 								imgui.PopStyleColor(1)
-								if ahov and cut then
-									imgui.SetTooltip('%s', tostring(article.text or ''))
+								if ahov then
+									imgui.SetTooltip('%s', suui.article_tip(article))
 								end
 
-								-- панель выбора суммы: варианты "A | B" или шаги от максимума для "до N"
-								if pk > 0.02 and has_panel then
-									local py = ap.y + ROW_H - 2
-									local ph = 46 * pk
-									if ph > 30 then
-										suui.mtext(ap.x + slide + 16, py + 5, 'Сумма:')
-										local opts = (pen.kind == 'choice') and pen.amounts or pen.presets
-										local bx0 = ap.x + slide + 80
-										for _, v in ipairs(opts) do
-											local on = selected_item and selected_item.amount == v
-											imgui.SetCursorPos(imgui.ImVec2(bx0, py))
-											if imgui.InvisibleButton(u8'##tk_pen' .. key .. '_' .. v, imgui.ImVec2(80, 28)) then
-												tkui.set_sel(key, article, v)
-												tkui.picker = nil
-											end
-											local bh = imgui.IsItemHovered()
-											local bk = suui.approach(tkui.hov, 'pb' .. key .. v, bh and 1 or 0, 10)
-											local fill = on and cl.def or suui.mix(cl.bg, cl.bg2, bk)
-											suui.box(bx0, py, 80, 28, suui.alpha(fill, pk), suui.alpha(suui.mix(cl.line, cl.def, math.max(bk, on and 1 or 0)), pk), 14)
-											gui.FaText(bx0 + 9, py + 6, fa.COINS, fa_font[2], suui.alpha(on and imgui.ImVec4(1, 1, 1, 1) or suui.gold(1), pk))
-											imgui.PushStyleColor(imgui.Col.Text, suui.alpha(on and imgui.ImVec4(1, 1, 1, 1) or cl.text, pk))
-											imgui.SetCursorPos(imgui.ImVec2(bx0 + 27, py + 5))
-											imgui.Text(u8(tkui.short(v)))
-											imgui.PopStyleColor(1)
-											bx0 = bx0 + 86
-										end
-										if selected_item then
-											imgui.SetCursorPos(imgui.ImVec2(bx0 + 6, py))
-											if imgui.InvisibleButton(u8'##tk_penrm' .. key, imgui.ImVec2(84, 28)) then
-												tkui.remove_sel(key)
-												tkui.picker = nil
-											end
-											local rh2 = imgui.IsItemHovered()
-											local rk = suui.approach(tkui.hov, 'prm' .. key, rh2 and 1 or 0, 10)
-											suui.box(bx0 + 6, py, 84, 28, suui.alpha(suui.mix(cl.bg, suui.alpha(RED, 0.3), rk), pk), suui.alpha(suui.mix(cl.line, RED, rk), pk), 14)
-											gui.FaText(bx0 + 16, py + 6, fa.TRASH, fa_font[2], suui.alpha(RED, pk))
-											imgui.PushStyleColor(imgui.Col.Text, suui.alpha(cl.text, pk))
-											imgui.SetCursorPos(imgui.ImVec2(bx0 + 36, py + 5))
-											imgui.Text(u8'Убрать')
-											imgui.PopStyleColor(1)
-										end
-									end
+								-- Amount range, custom amount or explicitly permitted alternatives.
+								if pk > 0.02 and has_panel and 46 * pk > 30 then
+									tkui.draw_picker(article, key, pen, selected_item, ap.x + slide + 16, ap.y + ROW_H - 2, RW - 32)
 								end
 
 								imgui.SetCursorPos(imgui.ImVec2(ap.x, ap.y + ROW_H + (46 * pk)))
