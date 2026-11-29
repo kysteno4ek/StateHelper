@@ -22885,7 +22885,11 @@ function suui.article_tip(article)
 	end
 	if type(article.note) == 'string' and article.note ~= '' then parts[#parts + 1] = article.note end
 	if type(article.repeatRule) == 'string' then parts[#parts + 1] = article.repeatRule end
-	return table.concat(parts, '\n\n')
+	local text = table.concat(parts, '\n\n')
+	text = text:gsub('%s+%-%s+', ' '):gsub('%s+%-$', '')
+	text = text:gsub('%s+\226\128\148%s+', ' '):gsub('%s+\226\128\148$', '')
+	text = text:gsub('%s+\226\128\147%s+', ' '):gsub('%s+\226\128\147$', '')
+	return text
 end
 
 function suui.title(article)
@@ -23642,6 +23646,7 @@ function tkui.parse_pen(p, text)
 	pen.max = amounts[#amounts]
 	if upto then
 		pen.kind = 'upto'
+		pen.min = 1
 		pen.presets = tkui.presets(pen.max)
 	elseif #amounts > 1 then
 		pen.kind = 'choice'
@@ -23655,7 +23660,7 @@ function tkui.pen_of(article)
 	local pen = tkui.pc[article]
 	if not pen then
 		if article.customAmount == true then
-			pen = {kind = 'custom', min = 1, max = 2147483647, amounts = {}}
+			pen = {kind = 'custom', min = tonumber(article.minAmount) or 1, max = 2147483647, amounts = {}, multiplier = tonumber(article.amountMultiplier) or 1}
 		else
 			pen = tkui.parse_pen(article.penalty, article.text)
 			if type(article.range) == 'table' and not article.upto then
@@ -23699,6 +23704,13 @@ function tkui.title(article)
 	return t
 end
 
+function tkui.amount_from_input(pen, value)
+	if type(value) ~= 'number' or value ~= value or value < 1 or value ~= math.floor(value) then return nil end
+	local multiplier = pen.multiplier or 1
+	if multiplier < 1 then return nil end
+	return value * multiplier
+end
+
 function tkui.valid_amount(pen, amount)
 	if type(amount) ~= 'number' or amount ~= amount or amount < 1 or amount > 2147483647 or amount ~= math.floor(amount) then return false end
 	if pen.kind == 'choice' then
@@ -23707,6 +23719,7 @@ function tkui.valid_amount(pen, amount)
 	elseif pen.kind == 'fixed' then
 		return amount == pen.max
 	elseif pen.kind == 'range' or pen.kind == 'upto' or pen.kind == 'custom' then
+		if pen.kind == 'custom' and amount % (pen.multiplier or 1) ~= 0 then return false end
 		return amount >= (pen.min or 1) and amount <= pen.max
 	end
 	return false
@@ -23739,7 +23752,8 @@ function tkui.draw_picker(article, key, pen, selected, x, y, width)
 	end
 	local value = tkui.values[key]
 	if not value then
-		value = new.int(selected and selected.amount or pen.min or (pen.kind == 'custom' and 1 or pen.max))
+		local initial = selected and selected.amount or pen.min or ((pen.kind == 'custom' or pen.kind == 'upto') and 1 or pen.max)
+		value = new.int(math.ceil(initial / (pen.multiplier or 1)))
 		tkui.values[key] = value
 	end
 	local right = x + width
@@ -23753,12 +23767,14 @@ function tkui.draw_picker(article, key, pen, selected, x, y, width)
 		imgui.SliderInt('##tk_range_' .. key, value, pen.min or 1, pen.max, '%d $')
 		imgui.PopItemWidth()
 	else
-		suui.mtext(x + 138, y + 5, 'Сумма отмывания')
+		local label = pen.multiplier == 3 and 'Размер взятки' or ((article.minAmount or article.amountLabel) and 'Сумма штрафа' or 'Сумма отмывания')
+		suui.mtext(x + 138, y + 5, label)
 	end
 	imgui.SetCursorPos(imgui.ImVec2(right - 156, y))
 	if imgui.Button(u8'Выбрать##tk_apply_' .. key, imgui.ImVec2(78, 28)) then
-		if tkui.valid_amount(pen, value[0]) then
-			tkui.set_sel(key, article, value[0])
+		local amount = tkui.amount_from_input(pen, value[0])
+		if tkui.valid_amount(pen, amount) then
+			tkui.set_sel(key, article, amount)
 			tkui.picker = nil
 		else
 			suui.notify('Укажите целую сумму в допустимом диапазоне.')
@@ -24217,7 +24233,7 @@ win.smart_ticket = imgui.OnFrame(
 								elseif pen.kind == 'range' then
 									pill_txt = 'от ' .. tkui.short(pen.min) .. ' до ' .. tkui.short(pen.max) .. '$'
 								elseif pen.kind == 'custom' then
-									pill_txt = 'сумма отмывания'
+									pill_txt = article.amountMultiplier == 3 and '3x размер взятки' or ((article.minAmount or article.amountLabel) and 'сумма штрафа' or 'сумма отмывания')
 								elseif pen.kind == 'upto' then
 									pill_txt = 'до ' .. tkui.short(pen.max) .. '$'
 								elseif pen.repeated then
