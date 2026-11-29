@@ -1,0 +1,38 @@
+name: Update Police database catalogue
+
+on:
+  push:
+    branches: [beta]
+    paths:
+      - 'data/AutoSu/**'
+      - 'data/AutoTicket/**'
+      - 'tools/generate_police_manifest.py'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: police-catalogue-beta
+  cancel-in-progress: false
+
+jobs:
+  catalogue:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out latest beta
+        uses: actions/checkout@v4
+        with:
+          ref: beta
+          fetch-depth: 1
+      - name: Generate commit-pinned catalogue
+        run: python3 tools/generate_police_manifest.py --repo . --output data/police-manifest.json
+      - name: Commit catalogue if changed
+        shell: bash
+        run: |
+          if git diff --quiet -- data/police-manifest.json; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- data/police-manifest.json
+          git commit -m 'Refresh Police database catalogue'
+          git push origin HEAD:beta
