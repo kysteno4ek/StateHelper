@@ -2,10 +2,11 @@ name: Update Police database catalogue
 
 on:
   push:
-    branches: [beta]
+    branches: [beta, main]
     paths:
       - 'data/AutoSu/**'
       - 'data/AutoTicket/**'
+      - 'data/tencode.json'
       - 'tools/generate_police_manifest.py'
   workflow_dispatch:
 
@@ -25,8 +26,10 @@ jobs:
         with:
           ref: beta
           fetch-depth: 1
+      - name: Fetch main TenCodes
+        run: git fetch origin main
       - name: Generate commit-pinned catalogue
-        run: python3 tools/generate_police_manifest.py --repo . --output data/police-manifest.json
+        run: python3 tools/generate_police_manifest.py --repo . --ten-revision FETCH_HEAD --output data/police-manifest.json
       - name: Commit catalogue if changed
         shell: bash
         run: |
