@@ -23767,7 +23767,7 @@ function tkui.draw_picker(article, key, pen, selected, x, y, width)
 		imgui.SliderInt('##tk_range_' .. key, value, pen.min or 1, pen.max, '%d $')
 		imgui.PopItemWidth()
 	else
-		local label = pen.multiplier == 3 and 'Размер взятки' or ((article.minAmount or article.amountLabel) and 'Сумма штрафа' or 'Сумма отмывания')
+		local label = (pen.multiplier or 1) > 1 and 'Размер взятки' or ((article.minAmount or article.amountLabel) and 'Сумма штрафа' or 'Сумма отмывания')
 		suui.mtext(x + 138, y + 5, label)
 	end
 	imgui.SetCursorPos(imgui.ImVec2(right - 156, y))
@@ -24233,7 +24233,7 @@ win.smart_ticket = imgui.OnFrame(
 								elseif pen.kind == 'range' then
 									pill_txt = 'от ' .. tkui.short(pen.min) .. ' до ' .. tkui.short(pen.max) .. '$'
 								elseif pen.kind == 'custom' then
-									pill_txt = article.amountMultiplier == 3 and '3x размер взятки' or ((article.minAmount or article.amountLabel) and 'сумма штрафа' or 'сумма отмывания')
+									pill_txt = (tonumber(article.amountMultiplier) or 1) > 1 and (tostring(article.amountMultiplier) .. 'x размер взятки') or ((article.minAmount or article.amountLabel) and 'сумма штрафа' or 'сумма отмывания')
 								elseif pen.kind == 'upto' then
 									pill_txt = 'до ' .. tkui.short(pen.max) .. '$'
 								elseif pen.repeated then
