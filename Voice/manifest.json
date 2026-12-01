@@ -1,0 +1,137 @@
+{
+  "format": 1,
+  "vosk": "0.3.32-win32",
+  "model": "vosk-model-small-ru-0.22",
+  "files": [
+    {
+      "path": "dependencies/effil/effil.lua",
+      "size": 1654,
+      "sha256": "5685236a73337237372226bef9740a6f7cb981998912724a0e4bd326da7e96dd"
+    },
+    {
+      "path": "dependencies/effil/libeffil.dll",
+      "size": 594432,
+      "sha256": "8ac736f5d9116fda2682909477bb7da83e53fbc1eaaeb2826aec35dbd6da874c"
+    },
+    {
+      "path": "libgcc_s_sjlj-1.dll",
+      "size": 1109458,
+      "sha256": "9dbfe37c0f66e4fd76672063e45da7c4058fd3027af105fbc89baa314cbb3718"
+    },
+    {
+      "path": "libstdc++-6.dll",
+      "size": 15105478,
+      "sha256": "fcad1fca2c901e0b62b750b2cebb1358d575f58eebb45ef9e74b8a056ebb0408"
+    },
+    {
+      "path": "libvosk.dll",
+      "size": 12888576,
+      "sha256": "82984352de21f271b41d703904d6953c85efc7c91a3f393e923109657bd68b08"
+    },
+    {
+      "path": "libwinpthread-1.dll",
+      "size": 512561,
+      "sha256": "5d4ff83c28a95be81ad7e0a9c9e10690c33b866a930419b9ebf5214de5c505a6"
+    },
+    {
+      "path": "licenses/Effil-LICENSE.txt",
+      "size": 1133,
+      "sha256": "148b3d22149185f1aafb970faa798ea06b82498d4dbb312e13e04a1716a435c4"
+    },
+    {
+      "path": "licenses/GCC-GPL-3.0.txt",
+      "size": 35147,
+      "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+    },
+    {
+      "path": "licenses/GCC-Runtime-Exception-3.1.txt",
+      "size": 3324,
+      "sha256": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74"
+    },
+    {
+      "path": "licenses/Vosk-Apache-2.0.txt",
+      "size": 10173,
+      "sha256": "bb618af833c817ab01c1564bd3ec75ba4b4f9cf30910a4a2168e30a674ee8cc6"
+    },
+    {
+      "path": "licenses/winpthreads-COPYING.txt",
+      "size": 2883,
+      "sha256": "63263614cdd29f2f93cba85e992f041b31f9fc7b4033692f31269489a8a1b177"
+    },
+    {
+      "path": "model/am/final.mdl",
+      "size": 15862383,
+      "sha256": "36d67b53dc90d96ea48097f9e17e7c5937689ad76cb8bed25091317bbaf25919"
+    },
+    {
+      "path": "model/conf/mfcc.conf",
+      "size": 131,
+      "sha256": "1e2228006d01d805ad1c267fee9f79709ca87ac51bd82b0e3f5c69ba543f0fc4"
+    },
+    {
+      "path": "model/conf/model.conf",
+      "size": 289,
+      "sha256": "dd7178da0e99fdbe489816c1e9702c3daa28e02accacc2993e0becb7af33b80c"
+    },
+    {
+      "path": "model/graph/disambig_tid.int",
+      "size": 25,
+      "sha256": "c3af3dbc5eb301c4b282480d785c04b1642a8db83210a12332e9790e50146fd2"
+    },
+    {
+      "path": "model/graph/Gr.fst",
+      "size": 32288259,
+      "sha256": "189b4f67c69eb34b9d8b47b12f184665e5445667ca5264579b61c6b9eb2cef1e"
+    },
+    {
+      "path": "model/graph/HCLr.fst",
+      "size": 32993810,
+      "sha256": "0b096f4676f306aa3e60d2244ef1e24c5c699b8794acf3c3946b59bcc9dca831"
+    },
+    {
+      "path": "model/graph/phones/word_boundary.int",
+      "size": 2166,
+      "sha256": "23081404fe1cc7338c013a4beec133637147d60472c06ab64ff88ee3d028a7b5"
+    },
+    {
+      "path": "model/ivector/final.dubm",
+      "size": 168048,
+      "sha256": "7dffe22bd992d7274fba925632bded4756d82dfd9b962d3c703110251fdf35b8"
+    },
+    {
+      "path": "model/ivector/final.ie",
+      "size": 9927287,
+      "sha256": "94f2558d00fe199ac01409281352eb16707ec075baaf9cc0d7b53011583cfa0e"
+    },
+    {
+      "path": "model/ivector/final.mat",
+      "size": 44975,
+      "sha256": "956577d396b636fe359b4321f10df5ed6a76bdfdec366b4a2b7d3242e524f04f"
+    },
+    {
+      "path": "model/ivector/global_cmvn.stats",
+      "size": 1077,
+      "sha256": "c600cbf4acfbfac99d587040d48dc31129cd635b112ff15bfa2e9d3b0cece1f8"
+    },
+    {
+      "path": "model/ivector/online_cmvn.conf",
+      "size": 95,
+      "sha256": "a2f3571754b64297cb7efb2e7ca3df61995c5a45fcbb97188f90613552bb2dfe"
+    },
+    {
+      "path": "model/ivector/splice.conf",
+      "size": 35,
+      "sha256": "9f0c5f7c82d18eaf25d8bce470efa9f7741f88411fe428774bc0a9bb69a24756"
+    },
+    {
+      "path": "model/README",
+      "size": 660,
+      "sha256": "b662517cacda14945e159538d6dd8faff23bd706e024c4fb338b6013c9939b9e"
+    },
+    {
+      "path": "README.md",
+      "size": 3957,
+      "sha256": "d82010efa877cd3f44c12fb425d398e2c7c474123f41cf8b52b2242968926f61"
+    }
+  ]
+}
