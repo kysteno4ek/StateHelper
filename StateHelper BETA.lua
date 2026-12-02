@@ -36987,7 +36987,7 @@ end
 function update_check()
 	if sh_update.check == 'checking' or sh_update.install == 'downloading' then return end
 	sh_update.check = 'checking'
-	sh_resource.fetch(raw_upd_info_url, dir .. '/State Helper/update-beta-cache.json', 256 * 1024, 15000,
+	sh_resource.fetch(raw_upd_info_url .. '?sh=' .. os.time() .. '-' .. (sh_resource.sequence + 1), dir .. '/State Helper/update-beta-cache.json', 256 * 1024, 15000,
 		function(_, data, _, reason)
 			sh_update.check = 'failed'
 			if not data then print('[SH Update] Manifest: ' .. tostring(reason)); return end
@@ -37062,7 +37062,9 @@ function update_download()
 				integrity_ok = integrity_ok and ok and verified
 			end
 			if not chunk or not named or manifest.version ~= version or not integrity_ok then
-				sh_update.failed('Обновление не прошло проверку. Текущий скрипт сохранён.', compile_error)
+				local hash_ok, actual_digest = pcall(sh_resource.sha256, source)
+				local validation = ('version=%s/%s; bytes=%s/%s; sha256=%s/%s; named=%s'):format(tostring(version), tostring(manifest.version), tostring(#source), tostring(manifest.size_bytes), tostring(hash_ok and actual_digest or 'unavailable'), tostring(manifest.sha256), tostring(named ~= nil))
+				sh_update.failed('Обновление не прошло проверку. Текущий скрипт сохранён.', compile_error or validation)
 				return
 			end
 			local previous = io.open(this_file_path, 'rb')
