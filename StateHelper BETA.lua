@@ -3,7 +3,7 @@ local math = math
 script_name('State Helper')
 script_authors('Kane')
 script_description('Script for employees of state organizations on the Arizona Role Playing Game')
-script_version('3.5.6')
+script_version('3.5.7')
 script_properties('work-in-pause')
 
 local ffi = require 'ffi'
@@ -517,6 +517,7 @@ end
 
 --> Окна mimgui
 local win = {}
+sh_ui = {}
 local windows = {
 	main = new.bool(false),
 	fast = new.bool(false),
@@ -668,9 +669,6 @@ imgui.Scroller = {
 id_bool_scroll = {}
 table_move = ''
 table_move_cmd = ''
-reminder_move = 0
-reminder_anim = 0
-reminder_anim_index = 0
 close_stats = true
 hovered_bool_not_child = false
 bool_tazer = false
@@ -743,14 +741,6 @@ bool_sob_rp_scroll = false
 run_sob = false
 sob_info = {}
 text_sob_chat = ''
-new_reminder = false
-new_rem = {}
-last_mouse_pos = {0, 0}
-last_child_y = {0, 0}
-child_clicked = {false, false}
-start_child = {true, true}
-del_rem = 0
-edit_rem = nil
 text_reminder = ''
 reminder_sound_pending = false
 stat_ses = {
@@ -1293,7 +1283,6 @@ setting = {
 			{name = u8'Повестка', rp = {u8'Извините, но я смогу Вас трудоустроить, так как у Вас на руках имеется повестка.', u8'Для трудоустройства необходимо иметь военный билет, либо не иметь повестки.', u8'Приходите после получения военного билета.'}}
 		}
 	},
-	reminder = {},
 	stat = {
 		cl = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 		afk = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -1582,23 +1571,285 @@ function sh_audit.audio_release()
 	if play then play.stream = nil end
 	if handle and handle ~= 0 then pcall(bass.BASS_StreamFree, handle) end
 end
+
+sh_timers = {launch_mode = 'after'}
+function sh_timers.finite(value, low, high)
+    return type(value) == 'number' and value == value and value ~= math.huge
+        and value ~= -math.huge and value >= low and value <= high
+end
+function sh_timers.initialize()
+    local changed, clean, ids = false, {}, {}
+    if type(setting.timers) ~= 'table' then setting.timers = {}; changed = true end
+    for _, item in ipairs(setting.timers) do
+        if #clean < 10 and type(item) == 'table'
+            and sh_timers.finite(item.id, 1, 2147483647) and item.id % 1 == 0 and not ids[item.id]
+            and type(item.label) == 'string' and #item.label <= 100
+            and sh_timers.finite(item.end_at, 1, 4102444800)
+            and sh_timers.finite(item.created_at, 1, item.end_at)
+            and type(item.sound) == 'boolean' then
+            clean[#clean + 1], ids[item.id] = item, true
+        else changed = true end
+    end
+    setting.timers = clean
+    sh_timers.loaded_at = os.time()
+    if sh_timers.payday_initialize() then changed = true end
+    for _, item in ipairs(clean) do
+        if not sh_timers.finite(item.duration, 1, 4102444800) then
+            item.duration, changed = math.max(1, item.end_at - item.created_at), true
+        end
+        if item.paused_remaining ~= nil and not sh_timers.finite(item.paused_remaining, 1, 4102444800) then
+            item.paused_remaining, changed = nil, true
+        end
+    end
+    -- Old schedules are archived once; they no longer run or appear in the UI.
+    if setting.reminder ~= nil then
+        if type(setting.reminder) == 'table' and next(setting.reminder) then
+            if type(setting.timer_legacy_reminders) ~= 'table' then setting.timer_legacy_reminders = {} end
+            for _, item in ipairs(setting.reminder) do
+                setting.timer_legacy_reminders[#setting.timer_legacy_reminders + 1] = item
+            end
+        end
+        setting.reminder, changed = nil, true
+    end
+    return changed
+end
+function sh_timers.payday_initialize()
+    local changed = false
+    if type(setting.payday) ~= 'table' then
+        setting.payday = {enabled = false, minutes = 5, last_event = 0}
+        return true
+    end
+
+    local config = setting.payday
+    if type(config.enabled) ~= 'boolean' then
+        config.enabled, changed = false, true
+    end
+    local minutes = tonumber(config.minutes)
+    if not sh_timers.finite(minutes, 1, 29) or minutes % 1 ~= 0 then
+        config.minutes, changed = 5, true
+    elseif config.minutes ~= minutes then
+        config.minutes, changed = minutes, true
+    end
+    local last_event = tonumber(config.last_event)
+    if not sh_timers.finite(last_event, 0, 4102444800) or last_event % 1 ~= 0 then
+        config.last_event, changed = 0, true
+    elseif config.last_event ~= last_event then
+        config.last_event, changed = last_event, true
+    end
+    return changed
+end
+
+function sh_timers.payday_next(now)
+    now = now or os.time()
+    if not sh_timers.finite(now, 1, 4102444800) then return nil end
+
+    local offset = sh_timers.offset()
+    local wall_time = now + offset
+    local date = os.date('*t', wall_time)
+    if type(date) ~= 'table' then return nil end
+
+    local hour, minute = date.hour, date.min
+    if minute < 30 then
+        minute = 30
+    else
+        hour, minute = hour + 1, 0
+    end
+
+    local ok, event_wall = pcall(os.time, {
+        year = date.year, month = date.month, day = date.day,
+        hour = hour, min = minute, sec = 0
+    })
+    if not ok or not sh_timers.finite(event_wall, 1, 4102444800) then return nil end
+    local event_time = event_wall - offset
+    if not sh_timers.finite(event_time, now + 0.001, 4102444800) then return nil end
+    return event_time
+end
+
+
+function sh_timers.minute_word(value)
+    local count=math.abs(math.floor(tonumber(value) or 0))
+    local last,hundred=count%10,count%100
+    if hundred>=11 and hundred<=14 then return 'минут' end
+    if last==1 then return 'минута' end
+    if last>=2 and last<=4 then return 'минуты' end
+    return 'минут'
+end
+
+function sh_timers.payday_message(value)
+    local count=math.max(0,math.ceil(tonumber(value) or 0))
+    local word=sh_timers.minute_word(count)
+    return 'До PayDay '..(word=='минута' and 'осталась ' or 'осталось ')..count..' '..word..'.'
+end
+
+function sh_timers.offset()
+    local value = tonumber(setting.time_offset)
+    return sh_timers.finite(value, -168, 168) and value * 3600 or 0
+end
+function sh_timers.target(fields, mode, now)
+    now = now or os.time()
+    local hour, minute = tonumber(fields.hour), tonumber(fields.min)
+    if not sh_timers.finite(hour, 0, 23) or not sh_timers.finite(minute, 0, 59)
+        or hour % 1 ~= 0 or minute % 1 ~= 0 then return nil, 'Некорректное время' end
+    if mode == 'after' then
+        if hour * 60 + minute == 0 then return nil, 'Укажите длительность таймера' end
+        return now + hour * 3600 + minute * 60, false
+    end
+    local year, month, day = tonumber(fields.year), tonumber(fields.mon), tonumber(fields.day)
+    if not sh_timers.finite(year, 1970, 2099) or not sh_timers.finite(month, 1, 12)
+        or not sh_timers.finite(day, 1, 31) or year%1~=0 or month%1~=0 or day%1~=0 then return nil, 'Некорректная дата' end
+    local ok, wall = pcall(os.time, {year=year, month=month, day=day, hour=hour, min=minute, sec=0})
+    if not ok or not sh_timers.finite(wall, 1, 4102444800) then return nil, 'Некорректная дата' end
+    local check = os.date('*t', wall)
+    if check.year ~= year or check.month ~= month or check.day ~= day then return nil, 'Некорректная дата' end
+    local target = wall - sh_timers.offset()
+    if target <= now then
+        local today = os.date('*t', now + sh_timers.offset())
+        if today.year ~= year or today.month ~= month or today.day ~= day then
+            return nil, 'Выберите будущую дату'
+        end
+        local next_wall = os.time({year=year, month=month, day=day+1, hour=hour, min=minute, sec=0})
+        return next_wall - sh_timers.offset(), true
+    end
+    return target, false
+end
+
+
+
+
+function sh_timers.create(label, target, sound)
+    local now = os.time()
+    if #setting.timers >= 10 then return false, 'Можно запустить не более 10 таймеров' end
+    if not sh_timers.finite(target, now + 1, 4102444800) then return false, 'Некорректное время таймера' end
+    local id, ids = 1, {}
+    for _, item in ipairs(setting.timers) do ids[item.id] = true end
+    while ids[id] do id = id + 1 end
+    label = tostring(label or ''):gsub('[%z\1-\31]', ' '):sub(1,100)
+    if label:match('^%s*$') then label = 'Таймер' end
+    setting.timers[#setting.timers + 1] = {id=id, label=label, end_at=target,
+        sound=sound == true, created_at=now, duration=target-now}
+    save()
+    return true
+end
+
+
+
+
+function sh_timers.remaining(item)
+    if item.paused_remaining then return math.ceil(item.paused_remaining) end
+    return math.max(0, math.ceil(item.end_at - os.time()))
+end
+
+function sh_timers.format_remaining(value)
+    value = math.max(0, math.ceil(value))
+    if value >= 3600 then return string.format('%02d:%02d:%02d', math.floor(value/3600), math.floor(value/60)%60, value%60) end
+    return string.format('%02d:%02d', math.floor(value/60), value%60)
+end
+function sh_timers.visible_rows()
+    local rows = {}
+    for _, item in ipairs(setting.timers or {}) do
+        if not item.paused_remaining then rows[#rows + 1] = item end
+    end
+    table.sort(rows, function(a,b) return a.end_at == b.end_at and a.id < b.id or a.end_at < b.end_at end)
+    return rows
+end
+
+function sh_timers.all_rows()
+    local rows = {}
+    for _, item in ipairs(setting.timers or {}) do rows[#rows+1] = item end
+    table.sort(rows,function(a,b)
+        if (a.paused_remaining~=nil) ~= (b.paused_remaining~=nil) then return not a.paused_remaining end
+        return a.end_at==b.end_at and a.id<b.id or a.end_at<b.end_at
+    end)
+    return rows
+end
+function sh_timers.nearest()
+    return sh_timers.visible_rows()[1]
+end
+function sh_timers.cancel(id)
+    for i,item in ipairs(setting.timers) do
+        if item.id == id then table.remove(setting.timers,i); save(); return end
+    end
+end
+function sh_timers.adjust(id, delta)
+    for _, item in ipairs(setting.timers) do
+        if item.id == id then
+            local left=math.max(0,sh_timers.remaining(item)+delta)
+            if item.paused_remaining and left>0 then
+                item.paused_remaining=math.min(4102444800,left)
+            else
+                item.paused_remaining=nil
+                item.end_at=math.min(4102444800,os.time()+left)
+            end
+            item.duration=math.min(4102444800,math.max(1,left,(item.duration or 1)+delta))
+            sh_timers.last_tick=nil
+            save()
+            return
+        end
+    end
+end
+function sh_timers.extend(id)
+    sh_timers.adjust(id,300)
+end
+
+function sh_timers.pause(id)
+    for _, item in ipairs(setting.timers) do
+        if item.id == id then
+            if item.paused_remaining then
+                item.end_at = math.min(4102444800, os.time() + item.paused_remaining)
+                item.paused_remaining = nil
+            else
+                local left = sh_timers.remaining(item)
+                if left <= 0 then return end
+                item.paused_remaining = left
+            end
+            save()
+            return
+        end
+    end
+end
+
+function sh_timers.tick()
+    local now, due = os.time(), {}
+    if sh_timers.last_tick == now then return end
+    sh_timers.last_tick = now
+    sh_timers.payday_tick()
+    for i=#setting.timers,1,-1 do
+        local item = setting.timers[i]
+        if not item.paused_remaining and item.end_at <= now then
+            due[#due+1] = item
+            table.remove(setting.timers,i)
+        end
+    end
+    table.sort(due,function(a,b) return a.end_at == b.end_at and a.id < b.id or a.end_at < b.end_at end)
+    for _,item in ipairs(due) do
+        local missed = item.end_at < sh_timers.loaded_at
+        sh_reminders.push({text=u8(item.label .. (missed and ' (пропущен)' or '')), sound=item.sound})
+    end
+    if #due > 0 then save() end
+end
+
 sh_reminders = {displaying = false}
 function sh_reminders.push(reminder)
 	if type(setting.pending_reminders) ~= 'table' then setting.pending_reminders = {} end
 	setting.pending_reminders[#setting.pending_reminders + 1] = {text = reminder.text, sound = reminder.sound == true}
 end
+function sh_reminders.visible()
+    return sampIsLocalPlayerSpawned() and not scene_active and not isGamePaused() and not isPauseMenuActive()
+end
 function sh_reminders.tick()
-	local queue = setting.pending_reminders
-	if type(queue) ~= 'table' then setting.pending_reminders = {}; return end
-	if sh_reminders.displaying and not windows.reminder[0] then
-		table.remove(queue, 1); sh_reminders.displaying = false; save()
-	end
-	if not sh_reminders.displaying and not windows.reminder[0] and #queue > 0 then
-		local item = queue[1]
-		if type(item) ~= 'table' or type(item.text) ~= 'string' then table.remove(queue, 1); save(); return end
-		text_reminder, reminder_sound_pending = item.text, item.sound == true
-		sh_reminders.displaying, windows.reminder[0] = true, true
-	end
+    sh_timers.tick()
+    local queue = setting.pending_reminders
+    if type(queue) ~= 'table' then setting.pending_reminders = {}; return end
+    if sh_reminders.displaying and not windows.reminder[0] then
+        table.remove(queue, 1); sh_reminders.displaying = false; save()
+    end
+    if not sh_reminders.visible() then return end
+    if not sh_reminders.displaying and not windows.reminder[0] and #queue > 0 then
+        local item = queue[1]
+        if type(item) ~= 'table' or type(item.text) ~= 'string' then table.remove(queue, 1); save(); return end
+        text_reminder, reminder_sound_pending = item.text, item.sound == true
+        sh_reminders.displaying, windows.reminder[0] = true, true
+    end
 end
 
 function sh_audit.safe_command_name(name)
@@ -2392,6 +2643,8 @@ imgui.OnInitialize(function()
 		bold_font[index] = add_text_font(bold, size)
 	end
 
+	sh_timers.payday_font = add_text_font(bold, 22)
+
 	iconRanges = imgui.new.ImWchar[3](fa.min_range, fa.max_range, 0)
 	fa_font[1] = imgui.GetIO().Fonts:AddFontFromMemoryCompressedBase85TTF(fa.get_font_data_base85('solid'), 8, config, iconRanges)
 	fa_font[2] = imgui.GetIO().Fonts:AddFontFromMemoryCompressedBase85TTF(fa.get_font_data_base85('solid'), 13, config, iconRanges)
@@ -2774,6 +3027,9 @@ function phone_mb_match_org(name)
 		{8, 'Армия SF', 'Армия СФ'},
 		{9, 'Пожар'},
 		{10, 'Тюрьм'},
+        {16, 'СМИ ЛС', 'Радиостанция Лос-Сантос', 'СМИ LS'},
+        {17, 'СМИ ЛВ', 'Радиостанция Лас-Вентурас', 'СМИ LV'},
+        {18, 'СМИ СФ', 'Радиостанция Сан-Фиерро', 'СМИ SF'},
 	}
 	for _, rule in ipairs(rules) do
 		for i = 2, #rule do
@@ -3009,6 +3265,7 @@ function injNotif()
 end
 
 function cefnotig(samp_text, duration_ms)
+    injNotif()
 	duration_ms = math.max(500, math.floor(tonumber(duration_ms) or 3000))
 	local light = setting.cl == 'White'
 	local textColor = light and '#1a1a1a' or '#f2f2f2'
@@ -3399,6 +3656,9 @@ local members_palette = {
 	{title = 0xFF739AFF, work = 0xFF0048FF},
 	{title = 0xFF739AFF, work = 0xFF0048FF},
 	{title = 0xFF739AFF, work = 0xFF0048FF},
+    {title=0xFF96E4A9,work=0xFF40C462},
+    {title=0xFF96E4A9,work=0xFF40C462},
+    {title=0xFF96E4A9,work=0xFF40C462},
 }
 function sh_audit.members_color(key)
 	local mb = setting.mb
@@ -3413,68 +3673,10 @@ end
 function main()
 	repeat wait(300) until isSampAvailable()
 	reset_state()
-	injNotif()
 	create_folder('Police', 'для полиции')
 
-	local function loadTenCodes()
-		tenCodes = {}
-		local tencode_path = dir .. '/State Helper/Police/tencode.json'
-		if doesFileExist(tencode_path) then
-			local file = io.open(tencode_path, 'r')
-			if file then
-				local data = file:read('*a')
-				file:close()
-				local success, all_codes = pcall(json.decode, data)
-				if success and type(all_codes) == 'table' then
-					local server_key_found = nil
-					local best_score = 0
-					if s_na ~= '' then
-						if type(all_codes[s_na]) == 'table' then
-							server_key_found = s_na
-							best_score = 100
-						end
-						for key, codes in pairs(all_codes) do
-							if type(key) == 'string' and type(codes) == 'table' then
-								local score = 0
-								if key == s_na then
-									score = 100
-								elseif key:find('^' .. s_na .. '[_-]', 1) then
-									score = 50
-								elseif key:find(s_na, 1, true) then
-									score = 10
-								end
-								if score > best_score then
-									best_score = score
-									server_key_found = key
-								end
-							end
-						end
-					end
-					local codes = all_codes[server_key_found or 'Default_Winslow_Scottdale_SaintRose_QueenCreek']
-					if type(codes) == 'table' then
-						for pattern, label in pairs(codes) do
-							local key, value = sh_audit.police_text(pattern), sh_audit.police_text(label)
-							if key and value then tenCodes[key] = value end
-						end
-					end
-				end
-			end
-		end
-	end
-
-	local tencode_path = dir .. '/State Helper/Police/tencode.json'
-	if not doesFileExist(tencode_path) then
-		sh_resource.download('https://raw.githubusercontent.com/kysteno4ek/StateHelper/main/data/tencode.json', tencode_path, function(id, status)
-			if status == dlstatus.STATUS_ENDDOWNLOADDATA then
-				lua_thread.create(function()
-					wait(1500)
-					loadTenCodes()
-				end)
-			end
-		end)
-	else
-		loadTenCodes()
-	end
+    sh_audit.reload_ten_codes = sh_audit.load_ten_codes
+    sh_audit.reload_ten_codes()
 
 	checkVehicleData()
 	thread = lua_thread.create(function() return end)
@@ -3482,6 +3684,7 @@ function main()
 	
 	local settingsUpdated
 	setting, settingsUpdated = apply_settings('Настройки.json', 'настроек', setting)
+    if setting.server_overrides ~= nil then setting.server_overrides=nil;settingsUpdated=true end
 	sh_audit.migrate_private_storage()
 	local private_browser_ok, private_browser_error = sh_audit.prepare_private_browser()
 	if not private_browser_ok then
@@ -3547,7 +3750,12 @@ function main()
 		for _, list in pairs(setting.fast.by_org) do shorten_fast_names(list) end
 	end
 
-	if setting.auto_jack == nil then setting.auto_jack = false settingsUpdated = true end
+    if setting.island ~= nil then setting.island=nil;settingsUpdated=true end
+    if sh_ui.norm_initialize() then settingsUpdated=true end
+    if sh_voice.initialize() then settingsUpdated = true end
+    if sh_timers.initialize() then settingsUpdated = true end
+	injNotif()
+    if setting.auto_jack == nil then setting.auto_jack = false settingsUpdated = true end
 	if setting.police_settings.keep_take_open == nil then
 		if setting.keep_take_open ~= nil then
 			setting.police_settings.keep_take_open = setting.keep_take_open
@@ -3817,32 +4025,11 @@ function main()
 	end
 	CefDialog()
 	sampRegisterChatCommand('shsigntrace', sign_trace_start)
-	local ip, port = sampGetCurrentServerAddress()
-	server = ip .. ':' .. port
-	for server_name, ip_list in pairs(ips) do
-		for _, ip_address in ipairs(ip_list) do
-			if ip_address == server then
-				s_na = server_name
-				break
-			end
-		end
-		if s_na ~= '' then
-			break
-		end
-	end
-	if s_na == '' then
-		local ok, srv_name = pcall(sampGetCurrentServerName)
-		if ok and type(srv_name) == 'string' and srv_name ~= '' then
-			local lower_name = srv_name:lower()
-			for server_name, _ in pairs(ips) do
-				if lower_name:find(server_name:lower(), 1, true) then
-					s_na = server_name
-					break
-				end
-			end
-		end
-	end
-	pcall(loadTenCodes)
+--> [SH-SMI]
+    SMI.init()
+--> [SH-SMI-End]
+
+    sh_audit.server_refresh()
 	if remove_old_org_commands(setting.org, false) then
 		save_cmd()
 	end
@@ -4012,7 +4199,7 @@ function main()
 			end
 			
 			if #cmd[1][i].key[2] ~= 0 then
-				rkeys.registerHotKey(cmd[1][i].key[2], 3, true, function() on_hot_key(cmd[1][i].key[2]) end)
+				rkeys.registerHotKey(cmd[1][i].key[2], 3, true, function(hotkey) on_hot_key(hotkey.keys) end)
 				table.insert(all_keys, cmd[1][i].key[2])
 			end
 		end
@@ -4040,10 +4227,7 @@ function main()
 		rkeys.registerHotKey(setting.police_settings.siren_key[2], 3, true, function() on_hot_key(setting.police_settings.siren_key[2]) end)
 		table.insert(all_keys, setting.police_settings.siren_key[2])
 	end
-	if setting.police_settings.auto_zm.func and #setting.police_settings.auto_zm.key[2] ~= 0 then
-		rkeys.registerHotKey(setting.police_settings.auto_zm.key[2], 3, true, send_z)
-		table.insert(all_keys, setting.police_settings.auto_zm.key[2])
-	end
+    sh_voice.refresh_auto_z()
 
 	su_accept_reg()
 
@@ -4269,14 +4453,19 @@ end
 		open_main()
 	end)
 	sh_roleplay.bind_commands()
+    sh_voice.register_command()
 	sh_usage_start()
 	while true do wait(0)
+        sh_voice.tick()
+        sh_ui.input_sync_tick()
+        sh_ui.main_cursor_restore_tick()
 		debug_frame()
 		cover_flush()
 		music_stream_tick()
 		ym_auth_poll()
 		http_poll()
 		sh_browser_tick()
+        sh_audit.server_tick()
 		phone_mb_tick()
 		sh_sign_arrival.tick()
 		sh_reminders.tick()
@@ -4934,21 +5123,6 @@ do
 				end
 			end
 		end
-		--> филигрань в углах
-		for _, sgn in ipairs({1, -1}) do
-			local cx = sgn == 1 and 10 or (w - 10)
-			for j = 0, 2 do
-				local a0 = 0.24 + j * 0.30
-				local ln = 6 + hash(j * 3.3 + cx) * 5
-				local x1 = cx + sgn * cos(a0) * ln
-				local y1 = 4.8 + y0 + sin(a0) * ln
-				line(cx, 4.8 + y0, x1, y1, c0, 0.5)
-			end
-			if w >= 560 then
-				fern(cx, 5.4 + y0, sgn == 1 and 0.16 or (pi - 0.16), 9 + hash(cx * 4.1) * 6, 2,
-					pk(P.frost[1], P.frost[2], P.frost[3], 0.10 * mul))
-			end
-		end
 	end
 
 	--> ---------- Гирлянда ----------
@@ -5155,8 +5329,6 @@ do
 			pp(x, y + 0.1 + ln)
 			pfill(cc(P.flake, 0.14))
 		end
-		crystal(9, y + 3, 1.9, cc(P.ice, 0.24), 0.4, 0.45)
-		crystal(w - 9, y + 3, 1.9, cc(P.ice, 0.24), 0.4, 0.45)
 	end
 
 	--> ---------- Снежная кромка карточки ----------
@@ -5187,15 +5359,6 @@ do
 				if aa > 0.006 then
 					local yy = py + 0.7 + k * 1.15
 					line(px + 24, yy, px + sw - 24, yy, pk(P.lip[1], P.lip[2], P.lip[3], aa), 0.6)
-				end
-			end
-			--> морозные усики по углам
-			for _, sg in ipairs(lip_sides) do
-				local cx = sg == 1 and (px + 13) or (px + sw - 13)
-				for j = 0, 2 do
-					local ln = 1.8 + hash(sg * 3.1 + j * 2.9 + py) * 2.4
-					line(cx, py + 0.7, cx + sg * ln * 0.72, py + 0.7 + ln,
-						pk(P.lip[1], P.lip[2], P.lip[3], a0 * 0.75), 0.5)
 				end
 			end
 			--> редкие снежинки на кромке
@@ -5543,7 +5706,7 @@ local function sh_copy_text(buffer, text, capacity)
 end
 
 local input_bufs = {}
-function gui.InputText(pos_draw, size_input, arg_text, name_input, buf_size_input, text_about, filter_buf, flag_input)
+function gui.InputText(pos_draw, size_input, arg_text, name_input, buf_size_input, text_about, filter_buf, flag_input, input_callback)
 	local cached = input_bufs[name_input]
 	if not cached or cached.size ~= buf_size_input then
 		cached = {size = buf_size_input, buf = imgui.new.char[buf_size_input](), last = arg_text}
@@ -5574,7 +5737,9 @@ function gui.InputText(pos_draw, size_input, arg_text, name_input, buf_size_inpu
 	imgui.SetCursorPos(imgui.ImVec2(pos_draw[1], pos_draw[2] - 2))
 	imgui.PushItemWidth(size_input)
 
-	if filter_buf:find('rus') then
+	if input_callback then
+        ret_true = imgui.InputText('##inp' .. name_input, arg_text_buf, ffi.sizeof(arg_text_buf), flag_input, input_callback)
+    elseif filter_buf:find('rus') then
 		ret_true = imgui.InputText('##inp' .. name_input, arg_text_buf, ffi.sizeof(arg_text_buf), flag_input, TextCallbackRus)
 	elseif filter_buf:find('en') then
 		ret_true = imgui.InputText('##inp' .. name_input, arg_text_buf, ffi.sizeof(arg_text_buf), flag_input, TextCallbackEn)
@@ -5782,7 +5947,7 @@ function gui.ListTableMove(pos_draw, arg_table, arg_num, name_table)
 		calc_very = calc_very - calc.x
 		
 		local popup_w = calc_very + calc.x + 39
-		local popup_h = 2 + (#arg_table * 27)
+		local popup_h = math.min(2 + (#arg_table * 27), 324)
 		local popup_x = pos_draw[1] - calc_very - 25 - calc.x
 		local popup_y = pos_draw[2] - 10
 		local scroll_x, scroll_y = imgui.GetScrollX(), imgui.GetScrollY()
@@ -5795,7 +5960,7 @@ function gui.ListTableMove(pos_draw, arg_table, arg_num, name_table)
 			popup_y = math.max(min_y, math.min(popup_y, max_y))
 		end
 		imgui.SetCursorPos(imgui.ImVec2(popup_x, popup_y))
-		imgui.BeginChild(u8'Окно выбора листа'.. name_table, imgui.ImVec2(popup_w, popup_h), false, imgui.WindowFlags.NoMove + imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse)
+		imgui.BeginChild(u8'Окно выбора листа'.. name_table, imgui.ImVec2(popup_w, popup_h), false, imgui.WindowFlags.NoMove)
 		
 		imgui.SetCursorPos(imgui.ImVec2(0, 0))
 		local p = imgui.GetCursorScreenPos()
@@ -6539,6 +6704,7 @@ function sh_audit.complete_setup(register)
 		or org == 6 and 'government' or (org == 7 or org == 8) and 'army'
 		or org == 9 and 'fire_department' or org == 10 and 'jail'
 		or org >= 11 and org <= 15 and 'police'
+        or org >= 16 and org <= 18 and 'smi'
 	local original, original_gun = cmd[1], setting.gun_func
 	local staged, names, added = deep_copy(original), {}, {}
 	for _, command in ipairs(staged) do names[command.cmd:lower()] = true end
@@ -6644,6 +6810,7 @@ function sh_usage_start()
 	end
 
 	local function current_server()
+        if type(s_na) == 'string' and ips[s_na] then return s_na end
 		local ip, port = sampGetCurrentServerAddress()
 		local address = type(ip) == 'string' and (ip:lower() .. ':' .. tostring(port))
 		if address and servers[address] then return servers[address] end
@@ -6663,7 +6830,7 @@ function sh_usage_start()
 
 	local function snapshot()
 		local org = not setting.first_start and tonumber(setting.org) or 0
-		if org < 1 or org > 15 or org ~= math.floor(org) then org = 0 end
+		if org < 1 or org > 18 or org ~= math.floor(org) then org = 0 end
 		return ('%d %s %d'):format(os.time(), current_server(), org)
 	end
 
@@ -8219,7 +8386,10 @@ end
 
 function set_song_status(action_music)
 	if action_music == 'STOP' then
+		local stopped_snapshot = sh_radio.snapshot()
 		mus.play_token = mus.play_token + 1
+		if stopped_snapshot then stopped_snapshot.token = mus.play_token end
+		sh_radio.stopped_music = stopped_snapshot
 		cover_drop_pending()
 		cover_release()
 		sh_audit.audio_release()
@@ -8469,6 +8639,3552 @@ local function winter_style_chip(id, x, y, w, h, title, dot, active)
 	return clicked
 end
 local members_settings_anim = nil
+sh_radio = {}
+sh_radio.links = {
+    record={
+    [1] = 'https://radiorecord.hostingradio.ru/rr_main96.aacp',
+    [2] = 'http://radiorecord.hostingradio.ru/mix96.aacp',
+    [3] = 'http://radiorecord.hostingradio.ru/party96.aacp',
+    [4] = 'http://radiorecord.hostingradio.ru/phonk96.aacp',
+    [5] = 'http://radiorecord.hostingradio.ru/gop96.aacp',
+    [6] = 'http://radiorecord.hostingradio.ru/rv96.aacp',
+    [7] = 'http://radiorecord.hostingradio.ru/dub96.aacp',
+    [8] = 'http://radiorecord.hostingradio.ru/bighits96.aacp',
+    [9] = 'http://radiorecord.hostingradio.ru/organic96.aacp',
+    [10] = 'http://radiorecord.hostingradio.ru/russianhits96.aacp'
+},
+    radio={
+    [1] = 'https://ep128.hostingradio.ru:8030/ep128',
+    [2] = 'https://dfm.hostingradio.ru/dfm128.mp3',
+    [3] = 'https://chanson.hostingradio.ru:8041/chanson-uncensored128.mp3',
+    [4] = 'http://listen.vdfm.ru:8000/dacha',
+    [5] = 'http://dorognoe.hostingradio.ru:8000/dorognoe',
+    [6] = 'http://icecast.vgtrk.cdnvideo.ru/mayakfm_mp3_192kbps',
+    [7] = 'http://nashe1.hostingradio.ru/nashe-128.mp3',
+    [8] = 'http://node-33.zeno.fm/0r0xa792kwzuv?rj-ttl=5&rj-tok=AAABfMtdjJ4AtC1pGWo1_ohFMw',
+    [9] = 'https://maximum.hostingradio.ru/maximum128.mp3',
+    [10] = 'http://listen1.myradio24.com:9000/5967'
+}
+}
+
+function sh_radio.snapshot()
+    if not (play and (play.status=='PLAY' or play.status=='PAUSE')) or play.switching or not play.stream then return nil end
+    local snapshot = {tab=play.tab, index=play.i, playlist=playlist_playing}
+    if play.tab == 'RECORD' or play.tab == 'RADIO' then
+        local links = sh_radio.links[play.tab == 'RECORD' and 'record' or 'radio']
+        snapshot.track = links and links[play.i]
+    elseif type(play.info) == 'table' and type(play.info.link) == 'string' and play.info.link ~= '' then
+        snapshot.track = {}
+        for key,value in pairs(play.info) do snapshot.track[key] = value end
+    end
+    return snapshot.track and snapshot or nil
+end
+
+sh_ui.radio_names = {
+    record = {'Record', 'Megamix', 'Party 24/7', 'Phonk', 'Гоп FM', 'Руки Вверх', 'Dupstep', 'Big Hits', 'Organic', 'Russian Hits'},
+    radio = {'Европа Плюс', 'DFM', 'Шансон', 'Радио Дача', 'Дорожное', 'Маяк', 'Наше', 'LoFi Hip-Hop', 'Максимум', '90s Eurodance'}
+}
+
+function sh_timers.draft_reset()
+    sh_timers.draft = {label = '', hour = 0, min = 5, sound = true}
+    sh_timers.launch_mode = 'after'
+end
+function sh_timers.open_editor()
+    if not sh_timers.draft then sh_timers.draft_reset() end
+end
+function sh_timers.draft_target()
+    local draft = sh_timers.draft
+    if not draft then return nil, 'Укажите время' end
+    local date = os.date('*t')
+    return sh_timers.target({hour=draft.hour, min=draft.min,
+        year=date.year, mon=date.month, day=date.day}, sh_timers.launch_mode)
+end
+function sh_timers.start_draft(minutes)
+    local draft = sh_timers.draft
+    local target, detail
+    if minutes then target = os.time() + minutes * 60
+    else target, detail = sh_timers.draft_target() end
+    if not target then
+        sh_timers.feedback, sh_timers.feedback_error = detail, true
+        sh_timers.feedback_until = os.clock() + 4
+        return false
+    end
+    local label = u8:decode(draft.label or '')
+    if label:match('^%s*$') then
+        label = minutes and ('Таймер на ' .. minutes .. ' мин') or 'Таймер'
+    end
+    local ok, message = sh_timers.create(label, target, draft.sound)
+    sh_timers.feedback = ok and 'Таймер запущен' or message
+    sh_timers.feedback_error, sh_timers.feedback_until = not ok, os.clock() + 4
+    if ok then draft.label = '' end
+    return ok
+end
+function sh_timers.button(id, label, x, y, w, h, selected, disabled, icon)
+    local pal=sh_ui.palette()
+    imgui.SetCursorPos(imgui.ImVec2(x,y))
+    local clicked = imgui.InvisibleButton('##timer_' .. id,imgui.ImVec2(w,h))
+    local hovered, active = imgui.IsItemHovered(), imgui.IsItemActive()
+    local right_clicked = hovered and imgui.IsMouseClicked(1)
+    local fill = selected and cl.def or cl.bg
+    if not selected and not disabled and (hovered or active) then
+        fill = sh_ui.ui.mix(cl.bg,cl.def,active and 0.25 or 0.12)
+    end
+    local border = not disabled and (selected or hovered or active) and cl.def or cl.line
+    gui.DrawBox({x,y},{w,h},fill,border,5,15)
+    local face = icon and fa_font[3] or font[3]
+    imgui.PushFont(face)
+    local text = icon or u8(label)
+    local size = imgui.CalcTextSize(text)
+    local color = selected and pal.tab_accent_text or pal.tab_text
+    if disabled then color = sh_ui.ui.alpha(pal.tab_muted,pal.fade(0.35)) end
+    imgui.PushStyleColor(imgui.Col.Text,color)
+    imgui.SetCursorPos(imgui.ImVec2(x+(w-size.x)/2,y+(h-size.y)/2))
+    imgui.Text(text)
+    imgui.PopStyleColor()
+    imgui.PopFont()
+    return clicked and not disabled, right_clicked and not disabled
+end
+function sh_timers.text(x,y,text,face,width,muted)
+    local pal=sh_ui.palette()
+    text = tostring(text or '')
+    imgui.PushFont(face)
+    if width and imgui.CalcTextSize(u8(text)).x > width then
+        repeat text = text:sub(1,-2) until text == '' or imgui.CalcTextSize(u8(text .. '...')).x <= width
+        text = text .. '...'
+    end
+    imgui.PopFont()
+    if muted then imgui.PushStyleColor(imgui.Col.Text,sh_ui.ui.alpha(pal.tab_muted,pal.fade(0.6))) end
+    gui.Text(x,y,text,face)
+    if muted then imgui.PopStyleColor() end
+end
+function sh_timers.stepper(id,x,y,key)
+    local draft = sh_timers.draft
+    gui.DrawBox({x,y},{128,44},cl.bg,cl.line,6,15)
+    local limit = key == 'hour' and 23 or 59
+    if sh_timers.button(id..'_minus','',x+4,y+9,24,26,false,draft[key]<=0,fa.MINUS) then
+        draft[key] = math.max(0,draft[key]-1)
+        sh_timers.feedback = nil
+    end
+    if sh_timers.button(id..'_plus','',x+100,y+9,24,26,false,draft[key]>=limit,fa.PLUS) then
+        draft[key] = math.min(limit,draft[key]+1)
+        sh_timers.feedback = nil
+    end
+    local text = string.format('%02d',draft[key])
+    imgui.PushFont(bold_font[3])
+    local size = imgui.CalcTextSize(text)
+    imgui.PopFont()
+    gui.Text(x+(128-size.x)/2,y+(44-size.y)/2,text,bold_font[3])
+end
+function sh_timers.select_mode(mode)
+    if mode == sh_timers.launch_mode then return end
+    sh_timers.launch_mode, sh_timers.feedback = mode, nil
+    if mode == 'until' then
+        local date = os.date('*t',os.time()+sh_timers.offset()+300)
+        sh_timers.draft.hour, sh_timers.draft.min = date.hour, date.min
+    else sh_timers.draft.hour, sh_timers.draft.min = 0,5 end
+end
+function sh_timers.creation_panel()
+    local pal=sh_ui.palette()
+    sh_timers.open_editor()
+    local draft = sh_timers.draft
+    gui.DrawBox({16,16},{292,337},cl.tab,cl.line,7,15)
+    gui.FaText(28,28,fa.CLOCK,fa_font[3],cl.def)
+    gui.Text(54,27,'Новый таймер',bold_font[1])
+    if sh_timers.button('after','Через',28,56,128,29,sh_timers.launch_mode=='after') then sh_timers.select_mode('after') end
+    if sh_timers.button('until','До времени',168,56,128,29,sh_timers.launch_mode=='until') then sh_timers.select_mode('until') end
+    sh_timers.text(28,99,'Название таймера',font[3],268,true)
+    draft.label=gui.InputText({33,123},254,draft.label,'##TimerLabel',256,u8'Например: перерыв')
+    sh_timers.text(28,157,'Часы',font[3],128,true)
+    sh_timers.text(168,157,'Минуты',font[3],128,true)
+    sh_timers.stepper('hours',28,180,'hour')
+    sh_timers.stepper('minutes',168,180,'min')
+    local target,tomorrow=sh_timers.draft_target()
+    local preview = target and (sh_timers.launch_mode=='until'
+        and ((tomorrow and 'Завтра в ' or 'Сегодня в ')..string.format('%02d:%02d',draft.hour,draft.min))
+        or ('До сигнала: '..sh_timers.format_remaining(target-os.time()))) or tomorrow
+    if sh_timers.feedback and os.clock() < sh_timers.feedback_until then
+        preview = sh_timers.feedback
+        imgui.PushStyleColor(imgui.Col.Text,sh_timers.feedback_error and pal.tab_error or cl.def)
+        sh_timers.text(28,232,preview,font[3],268)
+        imgui.PopStyleColor()
+    else sh_timers.text(28,232,preview,font[3],268,true) end
+    for i,minutes in ipairs({5,10,15,30}) do
+        if sh_timers.button('quick'..minutes,minutes..' мин',28+(i-1)*69,254,61,25) then
+            sh_timers.start_draft(minutes)
+        end
+    end
+    imgui.PushFont(font[3])
+    local sound_size = imgui.CalcTextSize(u8'Звуковой сигнал')
+    local switch_height = imgui.GetTextLineHeightWithSpacing() * 1.35
+    imgui.PopFont()
+    gui.Text(28,297-sound_size.y/2,'Звуковой сигнал',font[3])
+    imgui.SetCursorPos(imgui.ImVec2(296-switch_height*1.20,297-switch_height/2))
+    if gui.Switch('##TimerSound',draft.sound) then draft.sound=not draft.sound end
+    if sh_timers.button('start','Запустить таймер',28,318,268,26,true,#setting.timers>=10) then
+        sh_timers.start_draft()
+    end
+end
+function sh_timers.card(item,y,width)
+    local pal=sh_ui.palette()
+    local left=sh_timers.remaining(item)
+    local paused=item.paused_remaining~=nil
+    local accent=paused and sh_ui.ui.mix(cl.text,pal.tab_line,0.5) or pal.tab_accent
+    gui.DrawBox({0,y},{width,98},cl.bg,pal.tab_line,8,15)
+    gui.Draw({0,y+10},{3,78},accent,1,15)
+    local counter=sh_timers.format_remaining(left)
+    local size=sh_ui.fit_font(counter,bold_font[3],0.90,math.min(180,width*0.42))
+    imgui.PushStyleColor(imgui.Col.Text,accent)
+    gui.Text(width-14-size.x,y+28-size.y/2,counter)
+    imgui.PopStyleColor()
+    imgui.PopFont()
+    imgui.SetWindowFontScale(1)
+    sh_timers.text(14,y+10,item.label,bold_font[1],math.max(1,width-42-size.x))
+    local when=paused and 'На паузе' or ('Сигнал в '..os.date('%H:%M',item.end_at+sh_timers.offset()))
+    sh_timers.text(14,y+33,when,font[3],width-28,true)
+    local total=math.max(1,item.duration or (item.end_at-item.created_at))
+    local ratio=math.max(0,math.min(1,left/total))
+    gui.Draw({14,y+52},{width-28,3},pal.tab_line,2,15)
+    if ratio>0 then gui.Draw({14,y+52},{(width-28)*ratio,3},accent,2,15) end
+    local gap=8
+    local button_width=(width-28-2*gap)/3
+    if sh_timers.button('pause'..item.id,paused and 'Продолжить' or 'Пауза',14,y+61,button_width,27) then sh_timers.pause(item.id) end
+    local plus,minus=sh_timers.button('extend'..item.id,'+5 мин',14+button_width+gap,y+61,button_width,27)
+    if minus then sh_timers.adjust(item.id,-300) elseif plus then sh_timers.extend(item.id) end
+    if sh_timers.button('cancel'..item.id,'Остановить',14+2*(button_width+gap),y+61,button_width,27) then sh_timers.cancel(item.id) end
+end
+function sh_timers.draw_page()
+    imgui.SetCursorPos(imgui.ImVec2(4,39))
+    imgui.BeginChild('##TimersPage',imgui.ImVec2(840,369),false,
+        imgui.WindowFlags.NoMove+imgui.WindowFlags.NoScrollbar+imgui.WindowFlags.NoScrollWithMouse)
+    sh_timers.creation_panel()
+    gui.DrawBox({320,16},{504,337},cl.tab,cl.line,7,15)
+    local items=sh_timers.all_rows()
+    imgui.PushFont(bold_font[1]); local title_size=imgui.CalcTextSize(u8'Активные таймеры'); imgui.PopFont()
+    gui.Text(334,37-title_size.y/2,'Активные таймеры',bold_font[1])
+    local summary=tostring(#items)..' / 10'
+    imgui.PushFont(font[3]); local summary_size=imgui.CalcTextSize(summary); imgui.PopFont()
+    sh_timers.text(810-summary_size.x,37-summary_size.y/2,summary,font[3],100,true)
+    gui.DrawLine({334,58},{810,58},cl.line)
+    if #items==0 then
+        local title='Таймеры не запущены'
+        local hint='Задайте время слева или выберите интервал'
+        imgui.PushFont(fa_font[4]); local icon_size=imgui.CalcTextSize(fa.CLOCK); imgui.PopFont()
+        imgui.PushFont(bold_font[1]); local empty_size=imgui.CalcTextSize(u8(title)); imgui.PopFont()
+        imgui.PushFont(font[3]); local hint_size=imgui.CalcTextSize(u8(hint)); imgui.PopFont()
+        local top=205-(icon_size.y+16+empty_size.y+10+hint_size.y)/2
+        gui.FaText(572-icon_size.x/2,top,fa.CLOCK,fa_font[4],sh_ui.ui.alpha(cl.text,0.25))
+        sh_timers.text(572-empty_size.x/2,top+icon_size.y+16,title,bold_font[1],476,true)
+        sh_timers.text(572-hint_size.x/2,top+icon_size.y+16+empty_size.y+10,hint,font[3],476,true)
+    else
+        imgui.SetCursorPos(imgui.ImVec2(332,69))
+        imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding,imgui.ImVec2(0,0))
+        imgui.BeginChild('##ActiveTimersList',imgui.ImVec2(480,272),false,imgui.WindowFlags.NoMove)
+        imgui.PopStyleVar()
+        local width=math.max(1,imgui.GetContentRegionAvail().x-2)
+        for i,item in ipairs(items) do sh_timers.card(item,(i-1)*108,width) end
+        imgui.SetCursorPos(imgui.ImVec2(0,#items*108-10))
+        imgui.Dummy(imgui.ImVec2(width,1))
+        imgui.EndChild()
+    end
+    imgui.EndChild()
+end
+function sh_timers.round_button(id,x,y,icon,disabled)
+    local pal=sh_ui.palette()
+    imgui.SetCursorPos(imgui.ImVec2(x,y))
+    local clicked=imgui.InvisibleButton(id,imgui.ImVec2(28,28))
+    local hovered,active=imgui.IsItemHovered(),imgui.IsItemActive()
+    local fill=not disabled and active and cl.def or cl.bg
+    if hovered and not disabled and not active then fill=sh_ui.ui.mix(cl.bg,cl.def,0.16) end
+    gui.DrawCircle({x+14,y+14},13.5,fill)
+    imgui.PushFont(fa_font[3]); local size=imgui.CalcTextSize(icon); imgui.PopFont()
+    gui.FaText(x+14-size.x/2,y+14-size.y/2,icon,fa_font[3],
+        disabled and sh_ui.ui.alpha(pal.tab_muted,pal.fade(0.3)) or cl.text)
+    return clicked and not disabled
+end
+
+function sh_ui.norm_initialize()
+    local changed = false
+    local defaults = {enabled = false, hours = 4, period = 'day',
+        include_afk = false, notify = true, notified_key = ''}
+    if type(setting.stat_norm) ~= 'table' then
+        setting.stat_norm, changed = {}, true
+    end
+    local c = setting.stat_norm
+    for key, value in pairs(defaults) do
+        local saved = c[key]
+        if type(saved) ~= type(value) or (type(saved) == 'number'
+            and (saved ~= saved or saved == math.huge or saved == -math.huge)) then
+            c[key], changed = value, true
+        end
+    end
+    local hours = math.max(0.5, math.min(24, math.floor(c.hours * 2 + 0.5) / 2))
+    if hours ~= c.hours then c.hours, changed = hours, true end
+    if c.period ~= 'day' and c.period ~= 'week' then c.period, changed = 'day', true end
+    if #c.notified_key > 32 then c.notified_key, changed = '', true end
+    if type(setting.stat_on_screen.norm) ~= 'boolean' then
+        setting.stat_on_screen.norm, changed = false, true
+    end
+    return changed
+end
+
+function sh_ui.norm_data()
+    local c = setting.stat_norm
+    if type(c) ~= 'table' then return {enabled = false} end
+    local played = 0
+    for i = 1, c.period == 'week' and 7 or 1 do
+        for _, values in ipairs(c.include_afk and {setting.stat.cl, setting.stat.afk} or {setting.stat.cl}) do
+            local value = values[i]
+            if type(value) == 'number' and value == value and value > 0 and value < math.huge then
+                played = math.min(1e12, played + math.min(value, 1e12))
+            end
+        end
+    end
+    local target = c.hours * 3600
+    local remaining = math.max(0, target - played)
+    local complete = played >= target
+    local amount = complete and math.max(0, played - target) or remaining
+    local duration = string.format('%d ч %d мин', math.floor(amount / 3600), math.floor(amount % 3600 / 60))
+    local text = complete and ('Норма выполнена (+' .. duration .. ')') or ('До нормы: ' .. duration)
+    local date = os.date('*t')
+    local key = string.format('day:%04d-%02d-%02d', date.year, date.month, date.day)
+    if c.period == 'week' then
+        -- Seven stored days are summed; delivery is limited to one per calendar week.
+        local monday = os.time({year = date.year, month = date.month,
+            day = date.day - ((date.wday + 5) % 7), hour = 12})
+        key = 'week:' .. os.date('%Y-%m-%d', monday)
+    end
+    return {enabled = c.enabled, played = played, target = target,
+        remaining = remaining, progress = math.max(0, math.min(1, played / target)),
+        text = text, key = key, complete = complete}
+end
+
+function sh_ui.norm_tick()
+    local c = setting.stat_norm
+    if not c or not c.enabled or not c.notify then return end
+    local data = sh_ui.norm_data()
+    if not data.complete or c.notified_key == data.key then return end
+    c.notified_key = data.key
+    save()
+    sh_ui.notify('success','Норма онлайна выполнена')
+end
+
+
+sh_voice = {engine={},state='idle',request=0,down={},last_command=-10}
+
+function sh_voice.message(kind,text)
+    if setting.cef_notif then cefnotig('[SH] '..text,4500)
+    else sampAddChatMessage('[SH] '..text,0xFF5345) end
+end
+
+function sh_voice.initialize()
+    local changed=false
+    if type(setting.voice)~='table' then setting.voice={};changed=true end
+    local c=setting.voice
+    local budget=sh_voice.current_grammar_limit()
+    if c.grammar_budget~=budget then c.grammar_budget=budget;changed=true end
+    for key,value in pairs({enabled=false,idle_unload=120,sensitivity=0.75}) do
+        if type(c[key])~=type(value) then c[key]=value;changed=true end
+    end
+    if type(c.key)~='table' or type(c.key[1])~='string' or type(c.key[2])~='table' then
+        c.key={'E',{69}};changed=true
+    end
+    if type(c.device)~='number' or c.device~=math.floor(c.device) or c.device< -1 or c.device>65535 then
+        c.device=-1;changed=true
+    end
+    if type(c.device_name)~='string' then c.device_name='';changed=true end
+    local keys={}
+    for _,key in ipairs(c.key[2]) do
+        if type(key)=='number' and key==math.floor(key) and key>=1 and key<=255 then keys[#keys+1]=key end
+        if #keys==4 then break end
+    end
+    if #keys~=#c.key[2] then c.key[2]=keys;changed=true end
+    if c.sensitivity~=c.sensitivity or c.sensitivity<0.5 or c.sensitivity>1 then c.sensitivity=.75;changed=true end
+    if c.idle_unload~=c.idle_unload or c.idle_unload<0 or c.idle_unload>600 then c.idle_unload=120;changed=true end
+    if sh_voice.default_commands then
+        if c.commands==nil then c.commands=sh_voice.default_commands();changed=true
+        else
+            local validated,errors=sh_voice.validate_commands(c.commands)
+            if #errors>0 or encodeJson(validated)~=encodeJson(c.commands) then c.commands=validated;changed=true end
+        end
+    elseif type(c.commands)~='table' then c.commands={};changed=true end
+    if sh_voice.migrate_defaults() then changed=true end
+    if sh_voice.initialize_sections() then changed=true end
+    sh_voice.root=dir..'/State Helper/Voice'
+    sh_voice.commands_changed()
+    return changed
+end
+
+function sh_voice.file_status()
+    local f=io.open(sh_voice.root..'/libvosk.dll','rb')
+    if not f then return false,'Нет libvosk.dll (x86). Откройте папку Voice и README.' end
+    local mz=f:read(64)
+    if not mz or #mz<64 or mz:sub(1,2)~='MZ' then f:close();return false,'Повреждён файл libvosk.dll' end
+    local a,b,c,d=mz:byte(61,64)
+    local offset=a+b*256+c*65536+d*16777216
+    if offset>16777216 then f:close();return false,'Неверный PE-заголовок libvosk.dll' end
+    f:seek('set',offset);local pe=f:read(6);f:close()
+    if not pe or pe:sub(1,4)~='PE\0\0' or pe:sub(5,6)~='\76\1' then return false,'Нужна x86 DLL; x64 в MoonLoader не работает' end
+    f=io.open(sh_voice.root..'/model/am/final.mdl','rb')
+    if not f then return false,'Нет модели: Voice/model/am/final.mdl' end
+    f:close()
+    return true,'Vosk x86: DLL и модель найдены (совместимость проверяется при запуске)'
+end
+
+function sh_voice.auto_z_watch()
+    local now=os.clock()
+    if sh_voice.auto_z_watch_at and now-sh_voice.auto_z_watch_at<.5 then return end
+    sh_voice.auto_z_watch_at=now
+    local z=setting.police_settings and setting.police_settings.auto_zm
+    local v=setting.voice
+    if not z or not v then return end
+    local signature=table.concat({tostring(setting.org),tostring(z.func),table.concat(z.key[2],','),
+        tostring(v.enabled),table.concat(v.key[2],',')},'|')
+    if signature~=sh_voice.auto_z_signature then
+        sh_voice.auto_z_signature=signature;sh_voice.refresh_auto_z()
+    end
+end
+
+function sh_voice.auto_z_key_conflict(keys)
+    if #keys==0 then return false end
+    local own=sh_voice.auto_z_registered
+    for _,registered in ipairs(all_keys) do
+        if registered~=own and compare_array_disable_order(registered,keys) then return true end
+    end
+    local defined,count=rkeys.isHotKeyDefined(keys)
+    local own_match=own and compare_array_disable_order(own,keys)
+    return defined and not (own_match and count==1) or false
+end
+
+function sh_voice.apply_auto_z_key(key)
+    if sh_voice.auto_z_key_conflict(key[2]) then
+        sh_ui.notify('warning','Эта комбинация уже занята в скрипте')
+        return false
+    end
+    sh_voice.release_auto_z()
+    setting.police_settings.auto_zm.key=key
+    sh_voice.refresh_auto_z(true);save();return true
+end
+
+function sh_voice.auto_z_registration_warning(text)
+    if sh_voice.auto_z_registration_error==text then return end
+    sh_voice.auto_z_registration_error=text
+    sh_ui.notify('warning',text)
+end
+
+function sh_voice.auto_z_active()
+    local z=setting.police_settings and setting.police_settings.auto_zm
+    return z and z.func==true and setting.org>=11 and setting.org<=15
+end
+
+function sh_voice.release_auto_z()
+    local owned=sh_voice.auto_z_registered
+    if not owned then return end
+    rkeys.unRegisterHotKey(sh_voice.auto_z_registered_id or owned)
+    sh_voice.auto_z_registered_id=nil
+    for i,key in ipairs(all_keys) do if key==owned then table.remove(all_keys,i);break end end
+    sh_voice.auto_z_registered=nil
+end
+
+function sh_voice.refresh_auto_z(warn)
+    local z=setting.police_settings and setting.police_settings.auto_zm
+    local v=setting.voice
+    local active=sh_voice.auto_z_active()
+    local conflict=active and v and #v.key[2]>0 and compare_array_disable_order(z.key[2],v.key[2]) or false
+    if sh_voice.auto_z_conflict~=conflict then sh_voice.auto_z_hidden=false end
+    sh_voice.auto_z_conflict=conflict
+    local wanted=active and not (conflict and v.enabled) and #z.key[2]>0
+    if sh_voice.auto_z_registered and (not wanted or not compare_array_disable_order(sh_voice.auto_z_registered,z.key[2])) then sh_voice.release_auto_z() end
+    if wanted and not sh_voice.auto_z_registered then
+        if not sh_voice.auto_z_key_conflict(z.key[2]) then
+            local ok,id=pcall(rkeys.registerHotKey,z.key[2],3,true,send_z)
+            -- A numeric registration id is authoritative even in older table-only wrappers.
+            if ok and type(id)=='number' then
+                sh_voice.auto_z_registered_id=id
+                sh_voice.auto_z_registered=z.key[2];table.insert(all_keys,z.key[2])
+                sh_voice.auto_z_registration_error=nil
+            else sh_voice.auto_z_registration_warning('Не удалось зарегистрировать клавишу «Авто /z». Выберите другую комбинацию.') end
+        else sh_voice.auto_z_registration_warning('Эта комбинация уже занята в скрипте') end
+    end
+    if warn and conflict and v.enabled then sh_voice.warn_auto_z() end
+    return conflict
+end
+
+function sh_voice.warn_auto_z()
+    local now=os.time()
+    if sh_voice.auto_z_warning_at and now-sh_voice.auto_z_warning_at<60 then return end
+    sh_voice.auto_z_warning_at=now
+    sh_voice.message('warning','Клавиша '..setting.voice.key[1]..' занята функцией «Авто /z». Выберите, что оставить за ней.')
+end
+
+function sh_voice.disable_auto_z()
+    setting.police_settings.auto_zm.func=false
+    auto_z_state.range=false
+    sh_voice.refresh_auto_z();save()
+end
+
+function sh_voice.choose_voice_key()
+    current_key={'',{}};edit_key=true;lockPlayerControl(true)
+    imgui.OpenPopup(u8'Клавиша голосового управления')
+end
+
+function sh_voice.auto_z_card(y)
+    if not sh_voice.auto_z_conflict or sh_voice.auto_z_hidden then return y end
+    gui.DrawBox({16,y},{586,60},cl.tab,sh_ui.palette().tab_error,7,15)
+    imgui.PushFont(font[3])
+    for i,text in ipairs({'Клавиша '..setting.voice.key[1]..' занята функцией «Авто /z».',
+        'Выберите, что оставить за '..setting.voice.key[1]}) do
+        local encoded=u8(text);local size=imgui.CalcTextSize(encoded)
+        imgui.SetCursorPos(imgui.ImVec2(309-size.x/2,y+18+(i-1)*23-size.y/2));imgui.Text(encoded)
+    end
+    imgui.PopFont();y=y+72
+    if sh_timers.button('VoiceDisableAutoZ','Отключить авто /z',26,y,178,30) then sh_voice.disable_auto_z() end
+    if sh_timers.button('VoiceChangeConflictKey','Выбрать другую клавишу',220,y,178,30) then sh_voice.choose_voice_key() end
+    if sh_timers.button('VoiceHideAutoZ','Скрыть',414,y,178,30) then sh_voice.auto_z_hidden=true end
+    return y+44
+end
+
+function sh_voice.key_conflict(keys)
+    if #keys==0 then return nil end
+    sh_voice.refresh_auto_z()
+    local z=setting.police_settings.auto_zm
+    if sh_voice.auto_z_active() and compare_array_disable_order(keys,z.key[2]) then
+        return 'Клавиша занята функцией «Авто /z»','auto_z'
+    end
+    for _,key in ipairs(all_keys) do
+        if compare_array_disable_order(keys,key) then return 'Комбинация уже занята в скрипте' end
+    end
+    if rkeys.isHotKeyDefined(keys) then return 'Комбинация уже зарегистрирована' end
+end
+
+
+function sh_voice.apply_key(key)
+    local problem,kind=sh_voice.key_conflict(key[2])
+    if problem and kind~='auto_z' then sh_voice.key_error=problem;return false end
+    sh_voice.stop(true)
+    setting.voice.key=key
+    setting.voice.key_user_set=true
+    sh_voice.refresh_auto_z(true)
+    sh_voice.down={};sh_voice.key_error=nil;save()
+    return true
+end
+
+function sh_voice.blocked(test)
+    if not sampIsLocalPlayerSpawned() or not isGameWindowForeground() or isPauseMenuActive()
+        or sampIsChatInputActive() or sampIsDialogActive() or isSampfuncsConsoleActive()
+        or edit_key or edit_cmd or scene_active or camhack_active then return true end
+    if test then return false end
+    if sh_ui.foreign_cursor(true) then return true end
+    -- windows.dep_fmt is enabled by default; stat/player/swanted are HUD visibility flags.
+    -- Actual input owners are checked by foreign_cursor(), plus explicit editor/chat checks above.
+    return imgui.GetIO().WantTextInput
+end
+
+function sh_voice.start(test,mode)
+    if sh_voice.pending and mode~='confirm' then return end
+    if not test then sh_voice.variant_capture=false end
+    if not setting.voice or (not setting.voice.enabled and not test) or sh_voice.state~='idle' then return end
+    if sh_voice.blocked(test) then return end
+    local problem,kind
+    if not test then problem,kind=sh_voice.key_conflict(setting.voice.key[2]) end
+    if problem then if kind=='auto_z' then sh_voice.warn_auto_z() else sh_voice.message('warning',problem) end;return end
+    local available,status=sh_voice.file_status()
+    sh_voice.status=status
+    if not available then setting.voice.enabled=false;save();sh_voice.message('warning',status);return end
+    if not sh_voice.grammar then sh_voice.message('warning','Добавьте патч реестра голосовых команд');return end
+    local ok,error_text=pcall(function()
+        sh_voice.ensure_thread()
+        sh_voice.request=sh_voice.request+1
+        sh_voice.test=test==true;sh_voice.confirm_result=mode=='confirm'
+        sh_voice.stop_sent=false
+        sh_voice.cancelled=false
+        sh_voice.state='loading';sh_voice.level=0
+        sh_voice.input:push('start',sh_voice.request,mode=='confirm' and encodeJson({u8'подтверждаю',u8'отмена',u8'отбой','[unk]'}) or sh_voice.grammar(setting.voice.commands),setting.voice.idle_unload,test==true,setting.voice.device,setting.voice.device_name,sh_voice.variant_capture==true,mode,mode=='confirm' and math.max(0,sh_voice.pending.deadline-sh_voice.confirm_now()) or 0)
+    end)
+    if not ok then sh_voice.fail(tostring(error_text),true) end
+end
+
+function sh_voice.stop(cancel)
+    if sh_voice.input and sh_voice.state~='idle' then
+        if not sh_voice.stop_sent or (cancel and not sh_voice.cancelled) then
+            sh_voice.input:push(cancel and 'cancel' or 'stop',sh_voice.request)
+            sh_voice.stop_sent=true
+        end
+        if cancel then sh_voice.cancelled=true end
+        sh_voice.state='recognizing'
+    end
+end
+
+function sh_voice.fail(problem,startup)
+    sh_voice.clear_confirmation(nil,true)
+    sh_voice.status='Ошибка Voice: '..tostring(problem)
+    sh_voice.state='idle'
+    if startup then sh_voice.record_errors=0
+    else sh_voice.record_errors=(sh_voice.record_errors or 0)+1 end
+    if startup or sh_voice.record_errors>=3 then setting.voice.enabled=false;save() end
+    local disabled=not setting.voice.enabled
+    sh_voice.message('error',(disabled and 'Голосовое управление отключено. ' or 'Не удалось записать голос. ')..
+        (startup and 'Ошибка запуска: ' or 'Проверьте выбранный микрофон и доступ к нему в Windows. ')..tostring(problem))
+end
+
+function sh_voice.accept_result(json,duration,rtf)
+    sh_voice.diagnostics=sh_voice.diagnostics or {}
+    sh_voice.record_errors=0
+    sh_voice.diagnostics.duration=duration;sh_voice.diagnostics.rtf=rtf
+    if sh_voice.cancelled or (not sh_voice.pending and sh_voice.blocked(sh_voice.test)) then return end
+    local ok,result=pcall(decodeJson,json)
+    if not ok or type(result)~='table' or type(result.parts)~='table' then sh_voice.message('warning','Не распознано');return end
+    local texts,confidence,words={},1,0
+    for _,part in ipairs(result.parts) do
+        if type(part.text)=='string' and part.text~='' then texts[#texts+1]=part.text end
+        if type(part.result)=='table' then for _,word in ipairs(part.result) do
+            local c=tonumber(word.conf) or 0;confidence=math.min(confidence,c);words=words+1
+        end end
+    end
+    local heard=table.concat(texts,' ')
+    sh_voice.heard=heard;sh_voice.confidence=words>0 and confidence or 0
+    if sh_voice.accept_confirmation(heard,sh_voice.confidence,words) then return end
+    if sh_voice.variant_capture then
+        sh_voice.variant_capture=false;sh_voice.variant_text=heard
+        sh_voice.editor_message=heard~='' and 'Вариант распознан. Можно добавить его как фразу.' or 'Пустая запись: проверьте микрофон.'
+        return
+    end
+    if sh_voice.test then
+        sh_voice.message('info','Распознано: '..(heard~='' and u8:decode(heard) or '(пусто)')..
+            ' ('..math.floor(sh_voice.confidence*100)..'%)');return
+    end
+    if words==0 or confidence<setting.voice.sensitivity then
+        sh_voice.message('warning','Не распознано');return
+    end
+    local command=sh_voice.match(heard,setting.voice.commands)
+    if not command then sh_voice.message('warning','Не распознано');return end
+    if os.clock()-sh_voice.last_command<1 then return end
+    sh_voice.last_command=os.clock()
+    local success,message=sh_voice.dispatch(command)
+    sh_voice.message(success and 'success' or 'warning',message)
+end
+
+function sh_voice.tick()
+    sh_voice.core_tick()
+    sh_voice.native_diagnostics_tick()
+    if sh_voice.pending then
+        if sh_voice.pending.version~=sh_voice.commands_version then sh_voice.clear_confirmation(nil,true)
+        else sh_voice.confirmation_valid() end
+        if sh_voice.pending and sh_voice.pending.execution then sh_voice.confirm_pending() end
+    end
+    sh_voice.auto_z_watch()
+    if sh_voice.test_pending then sh_voice.test_pending=nil;sh_voice.start(true) end
+    if not sh_voice.thread or (sh_voice.state=='idle' and not sh_voice.devices_pending) then return end
+    if sh_voice.state~='idle' and sh_voice.blocked(sh_voice.test) and not sh_voice.cancelled then sh_voice.stop(true) end
+    for _=1,128 do
+        local kind,id,a,b,c=sh_voice.output:pop(0)
+        if not kind then break end
+        if kind=='closed' then sh_voice.clear_confirmation(nil,true);sh_voice.thread=nil;sh_voice.devices_pending=false;sh_voice.state='idle';break
+        elseif kind=='device' then sh_voice.devices[#sh_voice.devices+1]={id=b,name=a}
+        elseif kind=='devices_done' then sh_voice.devices_pending=false
+        elseif kind=='error' then sh_voice.fail(a,b=='startup')
+        elseif kind=='confirm_failed' and id==sh_voice.request then
+            sh_voice.state='idle'
+            if sh_voice.pending then sh_voice.pending.fallback=true;sh_voice.message('warning',sh_voice.confirmation_text()) end
+        elseif id==sh_voice.request then
+            if kind=='loading' then sh_voice.state='loading'
+            elseif kind=='grammar_metrics' then sh_voice.accept_native_metrics(a,b,c)
+            elseif kind=='loaded' then sh_voice.diagnostics=sh_voice.diagnostics or {};sh_voice.diagnostics.load=a
+            elseif kind=='listening' then sh_voice.state='listening'
+            elseif kind=='level' then sh_voice.level=a
+            elseif kind=='recognizing' then sh_voice.state='recognizing'
+            elseif kind=='result' then sh_voice.state='idle';sh_voice.accept_result(a,b,c)
+            elseif kind=='empty' then sh_voice.state='idle';if sh_voice.confirm_result then sh_voice.rearm_confirmation() else if sh_voice.variant_capture then sh_voice.variant_text='' end;sh_voice.variant_capture=false;if not sh_voice.cancelled then sh_voice.message('warning','Не распознано') end end
+            elseif kind=='cancelled' then sh_voice.state='idle';if sh_voice.pending then sh_voice.clear_confirmation(nil,true) end;sh_voice.variant_capture=false end
+        end
+    end
+    if sh_voice.thread then
+        local status,problem=sh_voice.thread:status()
+        if status=='dead' or status=='completed' or status=='failed' or status=='cancelled' then
+            sh_voice.thread=nil
+            if sh_voice.state~='idle' then sh_voice.fail(problem or 'Рабочий поток завершился') end
+        end
+    end
+end
+
+function sh_voice.on_message(msg,key)
+    if msg==0x0008 or (msg==0x0006 and key==0) then sh_voice.clear_confirmation(nil,true);sh_voice.down={};sh_voice.held=false;sh_voice.stop(true);return end
+    if msg~=0x100 and msg~=0x104 and msg~=0x101 and msg~=0x105 then return end
+    local down=msg==0x100 or msg==0x104
+    local previous=sh_voice.down[key];sh_voice.down[key]=down
+    if not setting.voice or not setting.voice.enabled then return end
+    local keys=setting.voice.key[2]
+    if #keys==0 then return end
+    local all=true
+    for _,vk in ipairs(keys) do if not sh_voice.down[vk] then all=false;break end end
+    if sh_voice.pending then
+        if not all then sh_voice.held=false;sh_voice.pending.armed=true
+        elseif down and not previous and sh_voice.pending.fallback and sh_voice.pending.armed then sh_voice.pending.execution=true;sh_voice.held=true end
+        return
+    end
+    if not all then
+        if sh_voice.held then sh_voice.held=false;if not sh_voice.test then sh_voice.stop(false) end end
+    elseif down and not previous and not sh_voice.held then sh_voice.held=true;sh_voice.start(false) end
+end
+
+function sh_voice.shutdown()
+    sh_voice.clear_confirmation(nil,true)
+    if sh_voice.command_registered then sampUnregisterChatCommand('shvoice');sh_voice.command_registered=nil end
+    if not sh_voice.thread then return end
+    local thread=sh_voice.thread
+    pcall(function()sh_voice.input:push('shutdown',sh_voice.request)end)
+    local deadline=os.time()+3
+    while os.time()<deadline do
+        local ok,kind=pcall(function()return sh_voice.output:pop(.1)end)
+        if not ok or kind=='closed' then break end
+        local valid,status=pcall(function()return thread:status()end)
+        if not valid or status=='dead' or status=='completed' or status=='failed' or status=='cancelled' then break end
+    end
+    if os.time()>=deadline then pcall(function()thread:cancel(0)end) end
+    sh_voice.thread=nil;sh_voice.state='idle';sh_voice.devices_pending=false
+end
+
+function sh_voice.accept_native_metrics(main_ms,confirm_ms,phrases)
+    sh_voice.diag=sh_voice.diag or {}
+    local d=sh_voice.diag
+    if main_ms>=0 then
+        d.main_ms=main_ms;d.grammar_phrases=phrases
+        if main_ms>1500 and not d.slow_warned then d.slow_warning_pending=true end
+    end
+    if confirm_ms>=0 then d.confirm_ms=confirm_ms end
+end
+
+function sh_voice.native_diagnostics_tick()
+    local d=sh_voice.diag
+    if d and d.slow_warning_pending and not d.slow_warned and not sh_voice.pending then
+        d.slow_warning_pending=nil;d.slow_warned=true
+        sh_voice.message('warning','Создание голосовой грамматики заняло больше 1500 мс. Уменьшите диапазон N.')
+    end
+end
+
+function sh_voice.native_diagnostic_text(fallback_phrases)
+    local d=sh_voice.diag or {}
+    return 'Грамматика: '..(d.grammar_phrases~=nil and tostring(d.grammar_phrases) or fallback_phrases~=nil and tostring(fallback_phrases) or '—')..
+        ' фраз, создание '..(d.main_ms~=nil and string.format('%.0f',d.main_ms) or '—')..
+        ' мс; подтверждение '..(d.confirm_ms~=nil and string.format('%.0f',d.confirm_ms) or '—')..' мс'
+end
+
+function sh_voice.dictionary_diagnostic_text()
+    local loaded=type(sh_voice.vocabulary)=='table'
+    return 'Словарь: '..(loaded and 'загружен' or 'не загружен')..
+        '; слов: '..tostring(loaded and (sh_voice.dictionary_words or 0) or 0)..
+        '; первая загрузка: '..(sh_voice.dictionary_first_load and string.format('%.3f с',sh_voice.dictionary_first_load) or 'ещё не выполнялась')
+end
+
+function sh_voice.command(argument)
+    if argument=='test' or argument=='тест' then sh_voice.test_pending=true;return end
+    local d=sh_voice.diagnostics or {}
+    local available,status=sh_voice.file_status()
+    sh_voice.message('info',status..' | '..sh_voice.state..' | загрузка '..string.format('%.2f',d.load or 0)..
+        ' с, запись '..string.format('%.2f',d.duration or 0)..' с, RTF '..string.format('%.2f',d.rtf or 0)..
+        ', очередь '..tostring(sh_voice.output and sh_voice.output:size() or 0))
+    sh_voice.message('info',sh_voice.dictionary_diagnostic_text())
+    sh_voice.message('info',sh_voice.grammar_diagnostic_text())
+end
+
+function sh_voice.register_command()
+    if not sampIsChatCommandDefined('shvoice') then
+        sampRegisterChatCommand('shvoice',sh_voice.command);sh_voice.command_registered=true
+    else sh_voice.status='Команда /shvoice занята другим скриптом' end
+end
+
+function sh_voice.draw_indicator(dl,origin,scale,w,h,alpha)
+    local pal=sh_ui.palette()
+    local left,right=origin.x+62*scale,origin.x+w-72*scale
+    local text=sh_voice.pending and ('Подтверждение: '..math.max(0,math.ceil(sh_voice.pending.deadline-sh_voice.confirm_now()))..' с') or sh_voice.state=='listening' and 'Слушаю...' or sh_voice.state=='loading' and 'Загрузка модели...' or 'Распознаю...'
+    local size=sh_ui.fit_font(text,bold_font[1],scale*1.25,math.max(1,right-left))
+    dl:AddTextFontPtr(bold_font[1],imgui.GetFontSize(),
+        imgui.ImVec2((left+right-size.x)/2,origin.y+(h-size.y)/2),
+        sh_ui.ui.u32(pal.text,alpha),u8(text))
+    imgui.PopFont();imgui.SetWindowFontScale(1)
+    local target=sh_voice.state=='listening' and math.min(1,(sh_voice.level or 0)*12) or .35
+    local level=sh_ui.ui.approach(sh_voice,'visual_level',target,2.8)
+    local time=os.clock()
+    for i=1,5 do
+        local wave=.5+.5*math.sin(time*(sh_voice.state=='listening' and 8 or 4)-i*.8)
+        local height=(5+(8+15*level)*wave)*scale
+        local x=origin.x+(23+(i-1)*6)*scale
+        dl:AddRectFilled(imgui.ImVec2(x,origin.y+(h-height)/2),
+            imgui.ImVec2(x+3*scale,origin.y+(h+height)/2),
+            sh_ui.ui.u32(pal.accent,alpha*(.65+.35*wave)),1.5*scale,15)
+    end
+end
+
+function sh_voice.center_text(x,cy,text,face)
+    imgui.PushFont(face or font[3])
+    local size=imgui.CalcTextSize(u8(text))
+    imgui.PopFont()
+    gui.Text(x,cy-size.y/2,text,face or font[3])
+end
+
+function sh_voice.button(id,label,x,y,w,h,selected,disabled,icon)
+    return stroi.btn('voice_'..id,x,y,w,h,label~='' and label or nil,icon,
+        selected and 'accent' or 'soft',disabled)
+end
+
+-- Shared key row. Inputs are CP1251; clipping and draw calls use UTF-8.
+function sh_ui.value_row(id,y,label,key_name,button_text,disabled,x,inactive,compact)
+    x=x or 26
+    local button_x=x+(compact and 466 or 366)
+    local pal=sh_ui.palette()
+    local assigned=type(key_name)=='string' and key_name~=''
+    imgui.PushFont(font[3])
+    local text_y=y+(25-imgui.CalcTextSize(u8(label)).y)/2
+    local caption=sh_ui.clip_text(label,button_x-x-36)
+    local key_x=x+imgui.CalcTextSize(caption).x+12
+    imgui.SetCursorPos(imgui.ImVec2(x,text_y));imgui.Text(caption)
+    imgui.PushStyleColor(imgui.Col.Text,assigned and not inactive and pal.key_green or pal.tab_muted)
+    imgui.SetCursorPos(imgui.ImVec2(key_x,text_y))
+    imgui.Text(sh_ui.clip_text(assigned and key_name or 'Не назначена',math.max(0,button_x-key_x-12)))
+    imgui.PopStyleColor();imgui.PopFont()
+    local clicked=gui.Button(u8(button_text)..'##'..id,{button_x,y},{compact and 100 or 200,25},disabled and true or nil)
+    return clicked and not disabled,y+25
+end
+
+
+function sh_ui.key_row(id,y,label,key_name,button_text,disabled,x,inactive,compact)
+    return sh_ui.value_row(id,y,label,key_name,button_text,disabled,x,inactive,compact)
+end
+
+function sh_voice.settings()
+    if sh_voice.page=='edit' then sh_voice.draw_editor();return end
+    if sh_voice.section and sh_voice.current_section() then sh_voice.user_settings(16);return end
+    local c=setting.voice
+    local pal=sh_ui.palette()
+    new_draw(16,36)
+    gui.Text(26,25,'Голосовое управление',font[3])
+    imgui.SetCursorPos(imgui.ImVec2(561,21))
+    if gui.Switch('##SHVoiceEnabled',c.enabled) then
+        c.enabled=not c.enabled
+        if c.enabled then
+            local available,status=sh_voice.file_status()
+            sh_voice.status=status
+            if not available then c.enabled=false end
+        end
+        if not c.enabled then sh_voice.stop(true) end
+        sh_voice.refresh_auto_z(true)
+        save()
+    end
+    local voiceY=64
+    local keyHeight=sh_voice.key_error and 70 or 50
+    new_draw(voiceY,keyHeight)
+    local keyClicked,keyBottom=sh_ui.key_row('SHVoiceKey',voiceY+6,'Текущая активация',
+        #c.key[2]>0 and u8:decode(c.key[1]) or nil,'Изменить клавишу активации')
+    if keyClicked then
+        current_key={'',{}};edit_key=true;lockPlayerControl(true);imgui.OpenPopup(u8'Клавиша голосового управления')
+    end
+    local result=key_edit(u8'Клавиша голосового управления',c.key,true)
+    if result[1] then sh_voice.apply_key(result[2]) end
+    gui.TextInfo({26,keyBottom-3},{'Удерживайте клавишу и говорите'})
+    if sh_voice.key_error then
+        imgui.PushStyleColor(imgui.Col.Text,pal.tab_error)
+        imgui.PushFont(font[2]);imgui.SetCursorPos(imgui.ImVec2(26,keyBottom+18))
+        imgui.Text(sh_ui.clip_text(sh_voice.key_error,566));imgui.PopFont();imgui.PopStyleColor()
+    end
+    voiceY=keyBottom+(keyHeight-31)+12
+    new_draw(voiceY,164)
+    gui.DrawLine({16,voiceY+38},{602,voiceY+38},cl.line)
+    gui.DrawLine({16,voiceY+74},{602,voiceY+74},cl.line)
+    gui.DrawLine({26,voiceY+120},{592,voiceY+120},cl.line)
+    sh_voice.center_text(26,voiceY+20,'Порог уверенности',font[3])
+    local sensitivity=gui.SliderBar('##SHVoiceConfidence',c.sensitivity*100,50,100,200,{340,voiceY+8.5})
+    if math.abs(sensitivity-c.sensitivity*100)>.1 then c.sensitivity=sensitivity/100;sh_voice.settings_dirty=true end
+    sh_voice.center_text(550,voiceY+20,tostring(math.floor(c.sensitivity*100))..'%',font[3])
+    sh_voice.center_text(26,voiceY+56,'Выгрузка модели (0 — не выгружать)',font[3])
+    local idle=math.floor(gui.SliderBar('##SHVoiceUnload',c.idle_unload,0,600,200,{340,voiceY+44.5})+.5)
+    if idle~=c.idle_unload then c.idle_unload=idle;sh_voice.settings_dirty=true end
+    sh_voice.center_text(550,voiceY+56,tostring(c.idle_unload)..' с',font[3])
+    if gui.Button(u8'Проверить микрофон##SHVoiceTest',{26,voiceY+86},{274,28}) then sh_voice.test_pending=true end
+    if gui.Button(u8'Открыть папку Voice##SHVoiceFolder',{310,voiceY+86},{282,28}) then
+        createDirectory(sh_voice.root)
+        shell32.ShellExecuteA(nil,'open',sh_voice.root,nil,nil,1)
+    end
+    if not sh_voice.status then local available,status=sh_voice.file_status();sh_voice.status=status end
+    sh_voice.hint(26,voiceY+126,sh_voice.status,566)
+    sh_voice.hint(26,voiceY+142,'Ручная установка: libvosk.dll x86 и модель в Voice/model.',566)
+    if sh_voice.settings_dirty and not imgui.IsAnyItemActive() then
+        if sh_voice.input then sh_voice.input:push('configure',0,'',c.idle_unload) end
+        save();sh_voice.settings_dirty=nil
+    end
+    local next_y=sh_voice.microphone_settings(sh_voice.auto_z_card(voiceY+176))
+    if sh_voice.user_settings then sh_voice.user_settings(next_y)
+    else imgui.SetCursorPos(imgui.ImVec2(16,voiceY+176));imgui.Dummy(imgui.ImVec2(1,12)) end
+end
+
+function sh_voice.hint(x,y,text,width)
+    imgui.PushStyleColor(imgui.Col.Text,sh_ui.palette().tab_muted)
+    imgui.PushFont(font[2]);imgui.SetCursorPos(imgui.ImVec2(x,y))
+    imgui.Text(sh_ui.clip_text(text,width))
+    imgui.PopFont();imgui.PopStyleColor()
+end
+
+-- Serialized into an effil VM: no captured MoonLoader state or FFI pointers.
+function sh_voice.ensure_thread()
+    if sh_voice.thread then return end
+    sh_voice.input=effil.channel();sh_voice.output=effil.channel()
+    sh_voice.thread=effil.thread(sh_voice.worker)(sh_voice.input,sh_voice.output,sh_voice.root,sh_voice.engine.create)
+end
+
+function sh_voice.refresh_devices()
+    if sh_voice.devices_pending then return end
+    sh_voice.devices={};sh_voice.devices_pending=true
+    local ok,problem=pcall(function()
+        sh_voice.ensure_thread()
+        sh_voice.input:push('devices')
+    end)
+    if not ok then sh_voice.devices_pending=false;sh_voice.status='Не удалось получить микрофоны: '..tostring(problem) end
+end
+
+function sh_voice.microphone_settings(y)
+    local c=setting.voice
+    local pal=sh_ui.palette()
+    if not sh_voice.devices then sh_voice.refresh_devices() end
+    local devices=sh_voice.devices or {}
+    local progress=gui.RevealProgress('SHVoiceDevicePicker',sh_voice.device_picker_open==true)
+    local list_height=(#devices+1)*40
+    new_draw(y,80+list_height*progress)
+    gui.Text(26,y+10,'Микрофон',bold_font[1])
+    local selected=c.device<0 and 'По умолчанию Windows' or u8:decode(c.device_name)
+    if selected=='' then selected='Выберите устройство' end
+    imgui.SetCursorPos(imgui.ImVec2(26,y+32))
+    if imgui.InvisibleButton('##SHVoiceMicrophone',imgui.ImVec2(450,34)) then
+        sh_voice.device_picker_open=not sh_voice.device_picker_open
+    end
+    local hovered=imgui.IsItemHovered()
+    gui.DrawBox({26,y+32},{450,34},sh_ui.ui.mix(cl.bg,cl.def,hovered and .12 or .04),
+        sh_voice.device_picker_open and cl.def or cl.line,6,15)
+    imgui.PushFont(font[3]);local text=sh_ui.clip_text(selected,374);local size=imgui.CalcTextSize(text)
+    imgui.SetCursorPos(imgui.ImVec2(38,y+49-size.y/2));imgui.Text(text);imgui.PopFont()
+    local arrow=sh_voice.device_picker_open and fa.ANGLE_UP or fa.ANGLE_DOWN
+    imgui.PushFont(fa_font[2]);local icon_size=imgui.CalcTextSize(arrow);imgui.PopFont()
+    gui.FaText(456-icon_size.x/2,y+49-icon_size.y/2,arrow,fa_font[2],cl.text)
+    if gui.Button(u8'Обновить##SHVoiceDevices',{492,y+32},{100,34},not sh_voice.devices_pending) then sh_voice.refresh_devices() end
+    if gui.BeginReveal(progress,y+74,list_height) then
+        local function row(id,name,index)
+            local top=y+74+index*40
+            local active=c.device==id and (id<0 or c.device_name==name)
+            imgui.SetCursorPos(imgui.ImVec2(26,top))
+            if imgui.InvisibleButton('##SHVoiceDevice'..id,imgui.ImVec2(566,34)) then
+                sh_voice.stop(true);c.device=id;c.device_name=id<0 and '' or name
+                sh_voice.device_picker_open=false;save()
+            end
+            local hover=imgui.IsItemHovered()
+            gui.DrawBox({26,top},{566,34},sh_ui.ui.mix(cl.bg,cl.def,active and .16 or hover and .08 or 0),
+                active and cl.def or cl.line,6,15)
+            imgui.PushFont(font[3]);local label=sh_ui.clip_text(id<0 and 'По умолчанию Windows' or u8:decode(name),496)
+            local size=imgui.CalcTextSize(label);imgui.SetCursorPos(imgui.ImVec2(38,top+(34-size.y)/2));imgui.Text(label);imgui.PopFont()
+            if active then
+                imgui.PushFont(fa_font[2]);local check=imgui.CalcTextSize(fa.CHECK);imgui.PopFont()
+                gui.FaText(574-check.x/2,top+(34-check.y)/2,fa.CHECK,fa_font[2],pal.tab_accent)
+            end
+        end
+        row(-1,'',0)
+        for i,device in ipairs(devices) do row(device.id,device.name,i) end
+        gui.EndReveal()
+    end
+    return y+92+list_height*progress
+end
+
+function sh_voice.worker(input,output,root,make_engine)
+    local math=require 'math'
+    local ffi=require 'ffi'
+    local bit=require 'bit'
+    local engine,microphone,stopped
+    local phase='startup'
+    local function emit(kind,id,a,b,c) output:push(kind,id or 0,a or '',b or 0,c or 0) end
+    local function cleanup()
+        if microphone then microphone:close();microphone=nil end
+        if engine then engine:unload() end
+    end
+    local ok,problem=xpcall(function()
+        engine=make_engine(root)
+        engine.api.SetThreadPriority(engine.api.GetCurrentThread(),-1)
+        local idle=120
+        local last_activity=engine:time()
+        while not stopped do
+            -- Infinite blocking wait when no model; a single timed wait unloads a cached model.
+            local kind,id,grammar,unload,test,device,device_name,free,mode,budget
+            engine:prune_confirm()
+            local timeout
+            if engine.model and idle>0 then timeout=math.max(0,last_activity+idle-engine:time()) end
+            if engine.confirm_rec then local remain=math.max(0,engine.confirm_at+30-engine:time());timeout=timeout and math.min(timeout,remain) or remain end
+            if timeout then kind,id,grammar,unload,test,device,device_name,free,mode,budget=input:pop(timeout)
+            else kind,id,grammar,unload,test,device,device_name,free,mode,budget=input:pop() end
+            if not kind then
+                engine:prune_confirm()
+                if engine.model and idle>0 and engine:time()-last_activity>=idle then engine:unload() end
+            elseif kind=='shutdown' then stopped=true
+            elseif kind=='configure' then idle=unload
+            elseif kind=='devices' then
+                for _,item in ipairs(engine:devices()) do emit('device',0,item.name,item.id) end
+                emit('devices_done',0)
+            elseif kind=='start' then
+                idle=unload
+                local began=engine:time()
+                if not engine.model then emit('loading',id) end
+                phase='startup'
+                local previous_metrics=engine.grammar_metrics
+                local started,start_error=pcall(engine.start,engine,grammar,free,mode)
+                if not started and mode~='confirm' then error(start_error) end
+                if not started then emit('confirm_failed',id,tostring(start_error))
+                else
+                if engine.grammar_metrics and engine.grammar_metrics~=previous_metrics then
+                    local metrics=engine.grammar_metrics
+                    emit('grammar_metrics',id,metrics.main_ms or -1,metrics.confirm_ms or -1,metrics.grammar_phrases or -1)
+                end
+                emit('loaded',id,engine:time()-began)
+                local cancel=false
+                -- Key release during model load must never open the microphone afterwards.
+                while true do
+                    local pending,pid,unused,new_idle=input:pop(0)
+                    if not pending then break end
+                    if pending=='devices' then for _,item in ipairs(engine:devices()) do emit('device',0,item.name,item.id) end;emit('devices_done',0)
+                    elseif pending=='configure' then idle=new_idle
+                    elseif pending=='shutdown' then stopped=true;cancel=true
+                    elseif (pending=='stop' or pending=='cancel') and pid==id then cancel=true end
+                end
+                if not cancel then
+                    phase='recording'
+                    microphone=engine:capture(device,device_name)
+                    emit('listening',id)
+                    local start=engine:time()
+                    local processing,bytes,energy,count=0,0,0,0
+                    local cancelled,release=false,false
+                    while not release do
+                        local command,cid,unused,new_idle=input:pop(0)
+                        if command=='shutdown' then cancelled=true;stopped=true;release=true
+                        elseif command=='cancel' and cid==id then cancelled=true;release=true
+                        elseif command=='stop' and cid==id then release=true
+                        elseif command=='configure' then idle=new_idle
+                        elseif command=='devices' then for _,item in ipairs(engine:devices()) do emit('device',0,item.name,item.id) end;emit('devices_done',0) end
+                        local elapsed=engine:time()-start
+                        if elapsed>=8 or (test and elapsed>=3) or (mode=='confirm' and elapsed>=math.max(0,budget or 0)) then release=true end
+                        if not release then
+                            local pcm,level= microphone:read()
+                            if pcm then
+                                bytes=bytes+#pcm;energy=energy+level;count=count+1
+local t=engine:time();local endpoint=engine:feed(pcm);processing=processing+engine:time()-t
+                                if mode=='confirm' and endpoint then release=true end
+                                emit('level',id,level)
+                            end
+                            engine.api.Sleep(10)
+                        end
+                    end
+                    -- Reset returns all outstanding headers. Consume queued data in FIFO order.
+                    microphone:stop()
+                    while true do
+                        local pcm,level=microphone:read(true)
+                        if not pcm then break end
+                        bytes=bytes+#pcm;energy=energy+level;count=count+1
+                        if not cancelled then local t=engine:time();engine:feed(pcm);processing=processing+engine:time()-t end
+                    end
+                    microphone:close();microphone=nil
+                    local duration=bytes/32000
+                    if not cancelled and duration>=0.3 and duration<=8.5 and count>0 and energy/count>=0.003 then
+                        emit('recognizing',id)
+                        local t=engine:time()
+                        -- Silence tail is in memory: microphone is already CLOSED.
+                        engine:feed(string.rep('\0',8000))
+                        local result=engine:finish()
+                        processing=processing+engine:time()-t
+                        emit('result',id,result,duration,processing/math.max(.001,duration))
+                    elseif not cancelled then emit('empty',id,duration)
+                    else emit('cancelled',id) end
+                else emit('cancelled',id) end
+                if engine.test_rec then engine.vosk.vosk_recognizer_free(engine.test_rec);engine.test_rec=nil end
+                end
+                last_activity=engine:time()
+                if mode=='confirm' and engine.confirm_rec then engine.confirm_at=last_activity end
+            end
+        end
+    end,debug.traceback)
+    local clean,clean_error=pcall(cleanup)
+    if not ok or not clean then emit('error',0,tostring(problem or clean_error),phase) end
+    emit('closed',0)
+end
+
+function sh_voice.engine.create(root)
+    local math=require 'math'
+    local ffi=require 'ffi'
+    local bit=require 'bit'
+    ffi.cdef[[
+        typedef struct { unsigned short wFormatTag,nChannels; unsigned long nSamplesPerSec,nAvgBytesPerSec;
+            unsigned short nBlockAlign,wBitsPerSample,cbSize; } SHVFormat;
+        typedef struct SHVHeader { char *lpData; unsigned long dwBufferLength,dwBytesRecorded;
+            uintptr_t dwUser; unsigned long dwFlags,dwLoops; struct SHVHeader *lpNext; uintptr_t reserved; } SHVHeader;
+        typedef struct { unsigned short wMid,wPid; unsigned long vDriverVersion;
+            uint16_t szPname[32]; unsigned long dwFormats; unsigned short wChannels,wReserved1; } SHVCaps;
+        unsigned int __stdcall waveInGetNumDevs(void);
+        unsigned int __stdcall waveInGetDevCapsW(uintptr_t,SHVCaps*,unsigned int);
+        int __stdcall WideCharToMultiByte(unsigned int,unsigned long,const uint16_t*,int,char*,int,const char*,int*);
+        unsigned int __stdcall waveInOpen(void **, unsigned int, const SHVFormat*,uintptr_t,uintptr_t,unsigned long);
+        unsigned int __stdcall waveInPrepareHeader(void*,SHVHeader*,unsigned int);
+        unsigned int __stdcall waveInUnprepareHeader(void*,SHVHeader*,unsigned int);
+        unsigned int __stdcall waveInAddBuffer(void*,SHVHeader*,unsigned int);
+        unsigned int __stdcall waveInStart(void*);
+        unsigned int __stdcall waveInReset(void*);
+        unsigned int __stdcall waveInClose(void*);
+        void* __stdcall GetCurrentThread(void);
+        int __stdcall SetThreadPriority(void*,int);
+        unsigned long __stdcall GetTickCount(void);
+        void __stdcall Sleep(unsigned long);
+        void vosk_set_log_level(int);
+        void* vosk_model_new(const char*);
+        void vosk_model_free(void*);
+        void* vosk_recognizer_new(void*,float);
+        void* vosk_recognizer_new_grm(void*,float,const char*);
+        void vosk_recognizer_set_words(void*,int);
+        void vosk_recognizer_reset(void*);
+        int vosk_recognizer_accept_waveform(void*,const char*,int);
+        const char* vosk_recognizer_result(void*);
+        const char* vosk_recognizer_final_result(void*);
+        void vosk_recognizer_free(void*);
+    ]]
+    assert(ffi.abi('32bit'),'Voice requires 32-bit LuaJIT')
+    local e={api=ffi.load('kernel32'),mm=ffi.load('winmm'),dlls={},parts={}}
+    function e:time()
+        local value=tonumber(self.api.GetTickCount())/1000
+        if self.clock_last and value<self.clock_last then self.clock_epoch=(self.clock_epoch or 0)+4294967.296 end
+        self.clock_last=value
+        return value+(self.clock_epoch or 0)
+    end
+    function e:load()
+        if self.vosk then return end
+        -- Retain dependency handles until this VM exits; never unload a live recognizer DLL.
+        for _,name in ipairs({'libwinpthread-1.dll','libgcc_s_sjlj-1.dll','libgcc_s_dw2-1.dll','libstdc++-6.dll'}) do
+            local f=io.open(root..'/'..name,'rb')
+            if f then f:close();self.dlls[#self.dlls+1]=ffi.load(root..'/'..name) end
+        end
+        self.vosk=ffi.load(root..'/libvosk.dll')
+        for _,name in ipairs({'vosk_set_log_level','vosk_model_new','vosk_model_free',
+            'vosk_recognizer_new','vosk_recognizer_new_grm','vosk_recognizer_set_words','vosk_recognizer_reset',
+            'vosk_recognizer_accept_waveform','vosk_recognizer_result','vosk_recognizer_final_result','vosk_recognizer_free'}) do
+            assert(self.vosk[name],'missing Vosk export: '..name)
+        end
+        self.vosk.vosk_set_log_level(-1)
+    end
+    function e:grammar_phrasecount(grammar)
+        -- The native grammar is a JSON string array; count unescaped opening quotes.
+        local count,inside,escaped=0,false,false
+        for i=1,#grammar do
+            local char=grammar:sub(i,i)
+            if escaped then escaped=false
+            elseif inside and char=='\\' then escaped=true
+            elseif char=='"' then inside=not inside;if inside then count=count+1 end end
+        end
+        return math.max(0,count-1) -- [unk] is sent to Vosk but is not a working phrase.
+    end
+    function e:start(grammar,free,mode)
+        self:load()
+        if not self.model then self.model=self.vosk.vosk_model_new(root..'/model');assert(self.model~=nil,'model load failed') end
+        self.active_confirm=mode=='confirm'
+        if self.active_confirm then
+            self:prune_confirm()
+            if not self.confirm_rec then
+                local began=self:time()
+                self.confirm_rec=self.vosk.vosk_recognizer_new_grm(self.model,16000,grammar)
+                local elapsed=math.max(0,math.floor((self:time()-began)*1000+.5))
+                assert(self.confirm_rec~=nil,'confirmation recognizer failed')
+                self.grammar_metrics={confirm_ms=elapsed}
+                self.vosk.vosk_recognizer_set_words(self.confirm_rec,1)
+            else self.vosk.vosk_recognizer_reset(self.confirm_rec) end
+            self.confirm_at=self:time();self.parts={};return
+        end
+        if free then
+            self.test_rec=self.vosk.vosk_recognizer_new(self.model,16000)
+            assert(self.test_rec~=nil,'free recognizer failed')
+            self.vosk.vosk_recognizer_set_words(self.test_rec,1)
+            self.parts={};return
+        end
+        if self.grammar~=grammar then
+            if self.rec then self.vosk.vosk_recognizer_free(self.rec);self.rec=nil end
+            local began=self:time()
+            self.rec=self.vosk.vosk_recognizer_new_grm(self.model,16000,grammar)
+            local elapsed=math.max(0,math.floor((self:time()-began)*1000+.5))
+            assert(self.rec~=nil,'grammar recognizer failed')
+            self.grammar_metrics={main_ms=elapsed,grammar_phrases=self:grammar_phrasecount(grammar)}
+            self.grammar=grammar
+            self.vosk.vosk_recognizer_set_words(self.rec,1)
+        else self.vosk.vosk_recognizer_reset(self.rec) end
+        self.parts={}
+    end
+    function e:feed(pcm)
+        local result=self.vosk.vosk_recognizer_accept_waveform((self.active_confirm and self.confirm_rec) or self.test_rec or self.rec,pcm,#pcm)
+        assert(result>=0,'Vosk accept_waveform failed')
+        if result~=0 then
+            self.parts[#self.parts+1]=ffi.string(self.vosk.vosk_recognizer_result((self.active_confirm and self.confirm_rec) or self.test_rec or self.rec))
+        end
+        return result~=0
+    end
+    function e:finish()
+        self.parts[#self.parts+1]=ffi.string(self.vosk.vosk_recognizer_final_result((self.active_confirm and self.confirm_rec) or self.test_rec or self.rec))
+        local result='{"parts":['..table.concat(self.parts,',')..']}'
+        if self.test_rec then self.vosk.vosk_recognizer_free(self.test_rec);self.test_rec=nil end
+        return result
+    end
+    function e:prune_confirm()
+        if self.confirm_rec and self:time()-self.confirm_at>=30 then self.vosk.vosk_recognizer_free(self.confirm_rec);self.confirm_rec=nil end
+    end
+    function e:unload()
+        if self.confirm_rec then self.vosk.vosk_recognizer_free(self.confirm_rec);self.confirm_rec=nil end
+        if self.test_rec then self.vosk.vosk_recognizer_free(self.test_rec);self.test_rec=nil end
+        if self.rec then self.vosk.vosk_recognizer_free(self.rec);self.rec=nil end
+        if self.model then self.vosk.vosk_model_free(self.model);self.model=nil end
+        self.grammar=nil;self.parts={}
+    end
+    function e:devices()
+        local output={}
+        for id=0,tonumber(self.mm.waveInGetNumDevs())-1 do
+            local caps=ffi.new('SHVCaps')
+            if self.mm.waveInGetDevCapsW(id,caps,ffi.sizeof(caps))==0 then
+                local size=self.api.WideCharToMultiByte(65001,0,caps.szPname,-1,nil,0,nil,nil)
+                if size>1 then
+                    local buffer=ffi.new('char[?]',size)
+                    if self.api.WideCharToMultiByte(65001,0,caps.szPname,-1,buffer,size,nil,nil)>0 then
+                        output[#output+1]={id=id,name=ffi.string(buffer)}
+                    end
+                end
+            end
+        end
+        return output
+    end
+    function e:resolve_device(id,name)
+        if not id or id<0 then return 0xFFFFFFFF end
+        local list=self:devices()
+        for _,item in ipairs(list) do if item.id==id and item.name==name then return id end end
+        for _,item in ipairs(list) do if item.name==name then return item.id end end
+        error('Selected microphone disconnected; choose another device in Voice settings')
+    end
+    function e:capture(device,device_name)
+        local c={headers={},data={},index=1,closed=false,stopping=false}
+        local handle=ffi.new('void*[1]')
+        local format=ffi.new('SHVFormat',{1,1,16000,32000,2,16,0})
+        local function check(code) assert(code==0,'waveIn error '..tonumber(code)) end
+        check(e.mm.waveInOpen(handle,self:resolve_device(device,device_name),format,0,0,0));c.handle=handle[0]
+        function c:stop()
+            if not self.stopping then check(e.mm.waveInReset(self.handle));self.stopping=true end
+        end
+        function c:close()
+            if self.closed then return end
+            self:stop()
+            for _,header in ipairs(self.headers) do check(e.mm.waveInUnprepareHeader(self.handle,header,ffi.sizeof('SHVHeader'))) end
+            check(e.mm.waveInClose(self.handle));self.closed=true
+        end
+        function c:read(drain)
+            local header=self.headers[self.index]
+            if not header or bit.band(tonumber(header[0].dwFlags),1)==0 then return end
+            local length=tonumber(header[0].dwBytesRecorded)
+            if length==0 then
+                if drain then self.index=self.index%#self.headers+1 end
+                return
+            end
+            local data=ffi.string(header[0].lpData,length)
+            local samples=ffi.cast('int16_t*',header[0].lpData)
+            local sum=0
+            for i=0,math.floor(length/2)-1 do local n=tonumber(samples[i])/32768;sum=sum+n*n end
+            local rms=math.sqrt(sum/math.max(1,length/2))
+            header[0].dwBytesRecorded=0
+            if not drain and not self.stopping then check(e.mm.waveInAddBuffer(self.handle,header,ffi.sizeof('SHVHeader'))) end
+            self.index=self.index%#self.headers+1
+            return data,rms
+        end
+        local ok,problem=pcall(function()
+            for i=1,4 do
+                local data=ffi.new('char[3200]');local header=ffi.new('SHVHeader[1]')
+                header[0].lpData=data;header[0].dwBufferLength=3200
+                check(e.mm.waveInPrepareHeader(c.handle,header,ffi.sizeof('SHVHeader')))
+                c.data[i]=data;c.headers[i]=header
+                check(e.mm.waveInAddBuffer(c.handle,header,ffi.sizeof('SHVHeader')))
+            end
+            check(e.mm.waveInStart(c.handle))
+        end)
+        if not ok then c:close();error(problem) end
+        return c
+    end
+    return e
+end
+
+
+sh_voice.volume_number_words = {
+    {u8'десять',10},{u8'двадцать',20},{u8'тридцать',30},{u8'сорок',40},
+    {u8'пятьдесят',50},{u8'шестьдесят',60},{u8'семьдесят',70},
+    {u8'восемьдесят',80},{u8'девяносто',90},{u8'сто',100}
+}
+
+function sh_voice.normalize(text)
+    if type(text)~='string' then return '' end
+    text=text:gsub('\208\129','\208\181'):gsub('\209\145','\208\181')
+    text=text:gsub('\208[\144-\175]',function(ch)
+        local b=ch:byte(2)
+        return b<160 and string.char(208,b+32) or string.char(209,b-32)
+    end):lower()
+    text=text:gsub('[%z\1-\127\194-\244][\128-\191]*',function(ch)
+        if #ch==1 then return ch:match('[a-z0-9]') and ch or ' ' end
+        local a,b=ch:byte(1,2)
+        if #ch==2 and ((a==208 and b>=176 and b<=191) or (a==209 and b>=128 and b<=143)) then return ch end
+        return ' '
+    end)
+    return (text:gsub('%s+',' '):match('^%s*(.-)%s*$'))
+end
+
+function sh_voice.music_ready()
+    if not sh_ui.music_active() then return false,'Музыка не играет' end
+    if play.switching then return false,'Дождитесь смены трека' end
+    return true
+end
+
+function sh_voice.music_transport(kind)
+    local ready,problem=sh_voice.music_ready()
+    if not ready then return false,problem end
+    local action=(kind=='resume' or kind=='pause') and 'pause' or kind
+    if not sh_ui.music_allowed(action) then return false,'Это действие сейчас недоступно для музыки' end
+    if kind=='pause' and play.status=='PAUSE' then return true,'Музыка уже на паузе' end
+    if kind=='resume' and play.status=='PLAY' then return true,'Музыка уже играет' end
+    if action=='pause' then set_song_status('PLAY_OR_PAUSE')
+    elseif action=='next' then next_track(true)
+    elseif action=='back' then back_track() end
+    return true
+end
+
+function sh_voice.music_volume(value)
+    local ready,problem=sh_voice.music_ready()
+    if not ready then return false,problem end
+    value=tonumber(value)
+    if not value or value~=value then return false,'Некорректная громкость' end
+    value=math.max(0,math.min(1,value))
+    sh_ui.set_volume(value)
+    return true
+end
+
+sh_voice.actions = {
+    pause={id='pause',title=u8'Пауза',run=function() return sh_voice.music_transport('pause') end},
+    resume={id='resume',title=u8'Продолжить',run=function() return sh_voice.music_transport('resume') end},
+    next={id='next',title=u8'Следующий трек',run=function() return sh_voice.music_transport('next') end},
+    back={id='back',title=u8'Предыдущий трек',run=function() return sh_voice.music_transport('back') end},
+    louder={id='louder',title=u8'Громче на 10%',run=function()
+        return sh_voice.music_volume((tonumber(play.volume) or 0)+0.1)
+    end},
+    quieter={id='quieter',title=u8'Тише на 10%',run=function()
+        return sh_voice.music_volume((tonumber(play.volume) or 0)-0.1)
+    end},
+    volume={id='volume',title=u8'Задать громкость',run=function(args)
+        return sh_voice.music_volume(args and args.value)
+    end},
+    mute={id='mute',title=u8'Выключить звук',run=function()
+        local ready,problem=sh_voice.music_ready()
+        if not ready then return false,problem end
+        local volume=tonumber(play.volume) or 0
+        if volume>0 then sh_voice.unmuted_volume=volume end
+        return sh_voice.music_volume(0)
+    end},
+    unmute={id='unmute',title=u8'Включить звук',run=function()
+        if (tonumber(play.volume) or 0)>0 then
+            local ready,problem=sh_voice.music_ready()
+            return ready,problem
+        end
+        return sh_voice.music_volume(sh_voice.unmuted_volume or 0.5)
+    end}
+}
+sh_voice.action_order={'pause','resume','next','back','louder','quieter','volume','mute','unmute'}
+
+function sh_voice.legacy_defaults()
+    local commands={
+        {id='pause',title=u8'Пауза',enabled=true,phrases={u8'пауза',u8'останови музыку'},action={type='pause',args={}}},
+        {id='resume',title=u8'Продолжить музыку',enabled=true,phrases={u8'продолжить музыку',u8'продолжи музыку'},action={type='resume',args={}}},
+        {id='next',title=u8'Следующий трек',enabled=true,phrases={u8'следующий трек',u8'следующая песня'},action={type='next',args={}}},
+        {id='back',title=u8'Предыдущий трек',enabled=true,phrases={u8'предыдущий трек',u8'предыдущая песня'},action={type='back',args={}}},
+        {id='louder',title=u8'Громче',enabled=true,phrases={u8'громче',u8'сделай громче'},action={type='louder',args={}}},
+        {id='quieter',title=u8'Тише',enabled=true,phrases={u8'тише',u8'сделай тише'},action={type='quieter',args={}}},
+        {id='mute',title=u8'Выключить звук',enabled=true,phrases={u8'выключить звук',u8'выключи звук'},action={type='mute',args={}}},
+        {id='unmute',title=u8'Включить звук',enabled=true,phrases={u8'включить звук',u8'включи звук'},action={type='unmute',args={}}}
+    }
+    for _,number in ipairs(sh_voice.volume_number_words) do
+        commands[#commands+1]={id='volume_'..number[2],title=u8('Громкость '..number[2]..'%'),enabled=true,
+            phrases={u8'громкость '..number[1]..u8' процентов'},action={type='volume',args={value=number[2]/100}}}
+    end
+    for _,command in ipairs(commands) do command.section='music' end
+    return commands
+end
+
+function sh_voice.vocabulary_warnings(phrases)
+    if sh_voice.vocabulary==nil then
+        local load_started=os.clock()
+        local file=io.open(sh_voice.root..'/model/graph/words.txt','rb')
+        sh_voice.vocabulary=false;sh_voice.vocabulary_cache={};sh_voice.dictionary_truncated=false
+        if file then
+            local words={};local count=0;local unique=0
+            for line in file:lines() do
+                local word=line:match('^(%S+)');if word and not words[word] then words[word]=true;unique=unique+1 end
+                count=count+1;if count>500000 then sh_voice.dictionary_truncated=true;break end
+            end
+            file:close();sh_voice.vocabulary=words
+            sh_voice.dictionary_words=unique
+            if sh_voice.dictionary_first_load==nil then sh_voice.dictionary_first_load=os.clock()-load_started end
+        end
+    end
+    if sh_voice.vocabulary_source~=sh_voice.vocabulary then
+        sh_voice.vocabulary_source=sh_voice.vocabulary
+        sh_voice.vocabulary_cache={}
+    end
+    sh_voice.vocabulary_cache=sh_voice.vocabulary_cache or {}
+    local missing,seen={},{}
+    for _,phrase in ipairs(phrases) do
+        local normalized=sh_voice.normalize(phrase)
+        local cached=sh_voice.vocabulary_cache[normalized]
+        if not cached then
+            cached={}
+            if type(sh_voice.vocabulary)=='table' then
+                local unique={}
+                for word in normalized:gmatch('%S+') do
+                    if not sh_voice.vocabulary[word] and not unique[word] then cached[#cached+1]=word;unique[word]=true end
+                end
+            end
+            sh_voice.vocabulary_cache[normalized]=cached
+        end
+        for _,word in ipairs(cached) do if not seen[word] then missing[#missing+1]=word;seen[word]=true end end
+    end
+    return missing
+end
+
+function sh_voice.row_phrase_status(row,current_id)
+    -- A nil dictionary requests a reload. Do it before comparing the cached dictionary identity.
+    if not row.removing and sh_voice.vocabulary==nil then sh_voice.vocabulary_warnings({}) end
+    local version=sh_voice.commands_version or 0
+    local cached=row.phrase_status_cache
+    if row.removing then return cached and cached.status or {missing={},dictionary=type(sh_voice.vocabulary)=='table',duplicate=false} end
+    if cached and cached.text==row.text and cached.version==version and cached.current_id==current_id
+        and cached.commands==setting.voice.commands and cached.dictionary==sh_voice.vocabulary
+        and cached.action==(sh_voice.editor and sh_voice.editor.action)
+        and cached.template_max==(sh_voice.editor and sh_voice.editor.args and sh_voice.editor.args.max) then return cached.status end
+    local status=sh_voice.phrase_status(row.text,current_id)
+    row.phrase_status_cache={text=row.text,version=version,current_id=current_id,
+        commands=setting.voice.commands,dictionary=sh_voice.vocabulary,status=status,
+        action=sh_voice.editor and sh_voice.editor.action,
+        template_max=sh_voice.editor and sh_voice.editor.args and sh_voice.editor.args.max}
+    return status
+end
+
+function sh_voice.editor_dirty()
+    return sh_voice.editor and encodeJson(sh_voice.editor_draft())~=sh_voice.editor.original
+end
+
+function sh_voice.editor_add_phrase(text)
+    local e=sh_voice.editor
+    if not e then return false end
+    local count=0
+    for _,row in ipairs(e.phrases) do if not row.removing then count=count+1 end end
+    if count>=16 then sh_voice.editor_error='Можно добавить не более 16 фраз';return false end
+    local normalized=sh_voice.normalize_template(text or '')
+    if normalized~='' then for _,row in ipairs(e.phrases) do
+        if not row.removing and sh_voice.normalize_template(row.text)==normalized then
+            sh_voice.editor_error='Такая фраза уже добавлена';return false
+        end
+    end end
+    e.serial=e.serial+1;e.phrases[#e.phrases+1]={id=e.serial,text=text or '',progress=0}
+    sh_voice.editor_error=nil
+    return true
+end
+
+function sh_voice.editor_close()
+    sh_voice.page='list';sh_voice.editor=nil;sh_voice.editor_confirm=nil;sh_voice.variant_capture=nil
+    bool_reset_tab_scroll=true
+    if sh_voice.editor_destination then tab_settings=sh_voice.editor_destination;sh_voice.editor_destination=nil end
+end
+
+function sh_voice.leave_editor(destination)
+    if sh_voice.page~='edit' then return true end
+    if sh_voice.editor_dirty() then
+        sh_voice.editor_destination=destination;sh_voice.editor_confirm='leave';return false
+    end
+    sh_voice.editor_close();return true
+end
+
+function sh_voice.editor_window_message(msg,key)
+    if key~=27 then return false end
+    if sh_voice.editor_esc and (msg==0x100 or msg==0x104) then consumeWindowMessage(true,false);return true end
+    if sh_voice.editor_esc and (msg==0x101 or msg==0x105) then
+        sh_voice.editor_esc=nil;consumeWindowMessage(true,false);return true
+    end
+    if (msg==0x100 or msg==0x104) and windows.main[0] and tab=='settings' and tab_settings==26 and sh_voice.page=='edit' then
+        sh_voice.editor_esc=true
+        if sh_voice.editor_confirm then sh_voice.editor_confirm=nil else sh_voice.leave_editor() end
+        consumeWindowMessage(true,false);return true
+    end
+    return false
+end
+
+function sh_voice.listen_variant()
+    if sh_voice.state~='idle' or sh_voice.blocked(true) then return end
+    sh_voice.variant_text=nil;sh_voice.variant_capture=true
+    sh_voice.start(true)
+    if sh_voice.state=='idle' then sh_voice.variant_capture=nil end
+end
+
+function sh_voice.editor_notice(y,text,error)
+    local pal=sh_ui.palette()
+    gui.DrawBox({16,y},{586,44},cl.tab,error and pal.tab_error or cl.line,7,15)
+    imgui.PushFont(font[3]);local encoded=sh_ui.clip_text(text,550);local size=imgui.CalcTextSize(encoded)
+    imgui.PushStyleColor(imgui.Col.Text,error and pal.tab_error or pal.tab_text)
+    imgui.SetCursorPos(imgui.ImVec2(309-size.x/2,y+(44-size.y)/2));imgui.Text(encoded)
+    imgui.PopStyleColor();imgui.PopFont()
+    return y+56
+end
+
+function sh_voice.editor_confirmation(y)
+    local mode=sh_voice.editor_confirm
+    if not mode then return y end
+    local title=mode=='leave' and 'Сохранить изменения перед выходом?' or mode=='delete' and 'Удалить голосовую команду?' or 'Заменить команды стандартными?'
+    y=sh_voice.editor_notice(y,title,false)
+    if mode=='leave' then
+        if sh_voice.button('VoiceConfirmSave','Сохранить',26,y,178,30) then
+            local destination=sh_voice.editor_destination
+            if sh_voice.save_command() then sh_voice.editor_destination=destination;sh_voice.editor_close() end
+        end
+        if sh_voice.button('VoiceConfirmDiscard','Не сохранять',220,y,178,30) then sh_voice.editor_close() end
+    else
+        if sh_voice.button('VoiceConfirmYes',mode=='delete' and 'Удалить' or 'Сбросить',26,y,372,30) then
+            if mode=='delete' then if sh_voice.editor.index then setting.voice.deleted_defaults=setting.voice.deleted_defaults or {};setting.voice.deleted_defaults[sh_voice.editor.id]=true;table.remove(setting.voice.commands,sh_voice.editor.index);sh_voice.commands_changed();save() end;sh_voice.editor_close()
+            else setting.voice.deleted_defaults={};setting.voice.defaults_skipped={};setting.voice.commands=sh_voice.default_commands();sh_voice.section=nil;sh_voice.commands_changed();save();sh_voice.editor_confirm=nil;bool_reset_tab_scroll=true end
+        end
+    end
+    if sh_voice.button('VoiceConfirmCancel','Отмена',414,y,178,30) then sh_voice.editor_confirm=nil;sh_voice.editor_destination=nil end
+    return y+44
+end
+
+function sh_voice.draw_editor()
+    local e=sh_voice.editor
+    if not e then sh_voice.page='list';return end
+    local backW,saveW,deleteW=91,112,100
+    local saveX=592-saveW-(e.index and deleteW+8 or 0)
+    if stroi.btn('voice_EditorBack',16,6,backW,26,'Назад',fa.ANGLE_LEFT,'soft') then sh_voice.leave_editor() end
+    local left,right=16+backW+12,saveX-12
+    local size=sh_ui.fit_font('Голосовая команда',bold_font[1],1,right-left)
+    imgui.SetCursorPos(imgui.ImVec2(left+(right-left-size.x)/2,19-size.y/2))
+    imgui.Text(u8'Голосовая команда');imgui.PopFont();imgui.SetWindowFontScale(1)
+    local dirty=sh_voice.editor_dirty()
+    if stroi.btn('voice_EditorSave',saveX,6,saveW,26,'Сохранить',fa.CHECK,'accent',not dirty) then sh_voice.save_command() end
+    if e.index and stroi.btn('voice_EditorDelete',592-deleteW,6,deleteW,26,'Удалить',fa.TRASH or fa.XMARK,'danger') then sh_voice.editor_confirm='delete' end
+    local y=sh_voice.editor_confirmation(48)
+    if sh_voice.page~='edit' then return end
+    if sh_voice.editor_error then y=sh_voice.editor_notice(y,sh_voice.editor_error,true)
+    elseif sh_voice.editor_success then y=sh_voice.editor_notice(y,sh_voice.editor_success,false) end
+    local progress=sh_ui.ui.approach(sh_voice,'editor_enter',1,4)
+    if gui.BeginReveal(progress,y-3,4006) then
+        new_draw(y,84);gui.Text(26,y+10,'Название',bold_font[1])
+        e.title=gui.InputText({34,y+46},548,e.title,'SHVoiceTitle_'..e.id,256,u8'Название команды')
+        y=sh_voice.editor_action(y+96)
+        y=sh_voice.template_hint(y)
+        new_draw(y,40);gui.Text(26,y+12,'Фразы распознавания',bold_font[1])
+        local count=0;for _,row in ipairs(e.phrases) do if not row.removing then count=count+1 end end
+        gui.Text(540,y+12,count..' / 16',font[3]);y=y+52
+        for i=#e.phrases,1,-1 do if e.phrases[i].removing and e.phrases[i].progress<=0 then table.remove(e.phrases,i) end end
+        for _,row in ipairs(e.phrases) do
+            local amount=sh_ui.ui.approach(row,'progress',row.removing and 0 or 1,4)
+            if gui.BeginReveal(amount,y-3,90) then
+                local row_visible=y+84>imgui.GetScrollY() and y<imgui.GetScrollY()+imgui.GetWindowHeight()
+                if row_visible then
+                new_draw(y,72)
+                row.text=gui.InputText({34,y+22},480,row.text,'SHVoicePhrase_'..e.id..'_'..row.id,512,u8'Фраза распознавания')
+                if sh_timers.round_button('VoicePhraseDelete'..row.id,554,y+7,fa.XMARK) then row.removing=true end
+                local status=sh_voice.row_phrase_status(row,e.id)
+                local message=status.problem or (status.overflow and 'Шаблон превышает бюджет грамматики') or status.duplicate and 'Фраза занята другой командой' or #status.missing>0 and 'Слова нет в словаре: '..u8:decode(table.concat(status.missing,', '))
+                    or status.dictionary and 'Проверено по словарю модели' or 'Словарь модели не установлен'
+                local pal=sh_ui.palette()
+                imgui.PushStyleColor(imgui.Col.Text,status.duplicate and pal.tab_error or pal.tab_muted)
+                gui.FaText(34,y+49,status.duplicate and fa.XMARK or #status.missing>0 and (fa.TRIANGLE_EXCLAMATION or fa.XMARK) or fa.CHECK,fa_font[2],status.duplicate and pal.tab_error or pal.tab_muted)
+                imgui.PushFont(font[2]);imgui.SetCursorPos(imgui.ImVec2(54,y+49));imgui.Text(sh_ui.clip_text(message,526));imgui.PopFont();imgui.PopStyleColor()
+                end
+                gui.EndReveal()
+            end
+            y=y+84*amount
+        end
+        if sh_voice.button('VoiceAddPhrase','Добавить фразу',26,y,566,30,false,count>=16) then sh_voice.editor_add_phrase('') end
+        y=y+42
+        new_draw(y,sh_voice.variant_text and 108 or 62)
+        if sh_voice.button('VoiceSpeakVariant','Сказать вариант',26,y+12,566,30,false,sh_voice.state~='idle') then sh_voice.listen_variant() end
+        if sh_voice.variant_text then
+            sh_voice.hint(26,y+52,u8:decode(sh_voice.variant_text),390)
+            if sh_voice.button('VoiceAddHeard','Добавить как фразу',414,y+64,178,28,false,sh_voice.variant_text=='') then sh_voice.editor_add_phrase(sh_voice.variant_text) end
+        end
+        y=y+(sh_voice.variant_text and 120 or 74)
+        gui.EndReveal()
+    end
+    imgui.SetCursorPos(imgui.ImVec2(16,y));imgui.Dummy(imgui.ImVec2(1,12))
+end
+
+-- Voice command sections: titles are UTF-8, like command titles.
+function sh_voice.initialize_sections()
+    local c=setting.voice
+    local sections={}
+    local ids={}
+    for _,id in ipairs(sh_voice.categories) do sections[#sections+1]={id=id,title=sh_voice.category_titles[id]};ids[id]=true end
+    if type(c.sections)=='table' then
+        for _,section in ipairs(c.sections) do
+            if type(section)=='table' and type(section.id)=='string' and #section.id>0 and #section.id<=64
+                and not ids[section.id] and type(section.title)=='string' and #section.title>0 and #section.title<=192 then
+                sections[#sections+1]={id=section.id,title=section.title};ids[section.id]=true
+            end
+        end
+    end
+    local changed=encodeJson(c.sections or {})~=encodeJson(sections)
+    c.sections=sections
+    for _,command in ipairs(c.commands) do
+        if not ids[command.section] then command.section='music';changed=true end
+    end
+    return changed
+end
+
+function sh_voice.current_section()
+    for _,section in ipairs(setting.voice.sections) do
+        if section.id==sh_voice.section then return section end
+    end
+end
+
+function sh_voice.open_section(id)
+    sh_voice.section=id;sh_voice.section_draft=nil;sh_voice.section_error=nil
+    sh_voice.editor_confirm=nil;bool_reset_tab_scroll=true
+end
+
+function sh_voice.add_section()
+    local title=(sh_voice.section_draft or ''):gsub('^%s+',''):gsub('%s+$','')
+    if title=='' then sh_voice.section_error='Введите название раздела';return false end
+    if #title>192 then sh_voice.section_error='Название раздела слишком длинное';return false end
+    for _,section in ipairs(setting.voice.sections) do
+        if section.title==title then sh_voice.section_error='Раздел с таким названием уже существует';return false end
+    end
+    local id='section_'..os.time()..'_'..(#setting.voice.sections+1)
+    local used={}
+    for _,section in ipairs(setting.voice.sections) do used[section.id]=true end
+    while used[id] do id=id..'_' end
+    setting.voice.sections[#setting.voice.sections+1]={id=id,title=title}
+    save();sh_voice.open_section(id)
+    return true
+end
+
+-- Voice actions: templates and data are UTF-8; notification messages are CP1251.
+sh_voice.categories={'music','timers','stats','ui','automation','rp'}
+sh_voice.category_titles={music=u8'Музыка',timers=u8'Таймеры',stats=u8'Статистика и норма',ui=u8'Интерфейс',automation=u8'Автоматизации',rp=u8'Отыгровки и служебное'}
+sh_voice.extra_defaults={}
+sh_voice.grammar_limit=800
+
+function sh_voice.copy(value)
+    if type(value)~='table' then return value end
+    local out={};for k,v in pairs(value) do out[k]=sh_voice.copy(v) end;return out
+end
+
+function sh_voice.register_action(action)
+    assert(type(action.id)=='string' and type(action.run)=='function','Invalid voice action')
+    assert(sh_voice.category_titles[action.category] and (action.risk=='safe' or action.risk=='confirm'),'Invalid voice action metadata')
+    action.params=action.params or {};action.slots=action.slots or {}
+    if not sh_voice.actions[action.id] then sh_voice.action_order[#sh_voice.action_order+1]=action.id end
+    sh_voice.actions[action.id]=action
+end
+
+function sh_voice.add_default(command)
+    local action=assert(sh_voice.actions[command.action.type])
+    command.section=action.category;command.builtin=true
+    sh_voice.extra_defaults[#sh_voice.extra_defaults+1]=command
+end
+
+function sh_voice.setup_actions()
+    for _,id in ipairs(sh_voice.action_order) do
+        local action=sh_voice.actions[id]
+        action.category='music';action.risk='safe';action.params={};action.slots={}
+    end
+    sh_voice.number_words={};sh_voice.number_index={}
+    for n=0,180 do
+        local forms={}
+        for _,gender in ipairs({'male','female'}) do for _,case in ipairs({'normal','genitive'}) do
+            local word=sh_voice.number_form(n,gender,case)
+            forms[word]=true;sh_voice.number_index[word]=n
+        end end
+        if n>0 then sh_voice.number_words[#sh_voice.number_words+1]={sh_voice.number_form(n),n,forms=forms} end
+    end
+    sh_voice.number_index[u8'нуль']=0;sh_voice.number_index[u8'ноль ноль']=0
+end
+
+function sh_voice.number_form(n,gender,case)
+    if type(n)~='number' or n~=math.floor(n) or n<0 or n>180 then return nil end
+    if not sh_voice.numerals then
+        sh_voice.numerals={}
+        for key,text in pairs({units=u8'ноль один два три четыре пять шесть семь восемь девять десять одиннадцать двенадцать тринадцать четырнадцать пятнадцать шестнадцать семнадцать восемнадцать девятнадцать',
+            gen=u8'нуля одного двух трех четырех пяти шести семи восьми девяти десяти одиннадцати двенадцати тринадцати четырнадцати пятнадцати шестнадцати семнадцати восемнадцати девятнадцати',
+            tens=u8'двадцать тридцать сорок пятьдесят шестьдесят семьдесят восемьдесят девяносто',
+            gentens=u8'двадцати тридцати сорока пятидесяти шестидесяти семидесяти восьмидесяти девяноста'}) do
+            local a={};for word in text:gmatch('%S+') do a[#a+1]=word end;sh_voice.numerals[key]=a
+        end
+    end
+    local gen=case=='genitive'
+    if n>=100 then return (gen and u8'ста' or u8'сто')..(n==100 and '' or ' '..sh_voice.number_form(n-100,gender,case)) end
+    if n>=20 then
+        return sh_voice.numerals[gen and 'gentens' or 'tens'][math.floor(n/10)-1]..(n%10==0 and '' or ' '..sh_voice.number_form(n%10,gender,case))
+    end
+    if gender=='female' and n==1 then return gen and u8'одной' or u8'одну' end
+    if gender=='female' and n==2 and not gen then return u8'две' end
+    return sh_voice.numerals[gen and 'gen' or 'units'][n+1]
+end
+
+function sh_voice.parse_number(words)
+    if not sh_voice.number_index then sh_voice.setup_actions() end
+    local phrase=sh_voice.normalize(words)
+    local numeric=phrase:match('^%d+$') and tonumber(phrase)
+    if numeric and numeric<=180 then return numeric end
+    return sh_voice.number_index[phrase]
+end
+
+function sh_voice.normalize_template(text)
+    if type(text)~='string' then return '' end
+    text=text:gsub('{([A-Za-z]+)}',function(slot)return ' shvoiceslot'..slot:lower()..' 'end)
+    text=text:gsub('{',' shvoiceopenbrace '):gsub('}',' shvoiceclosebrace ')
+    text=sh_voice.normalize(text)
+    text=text:gsub('shvoiceopenbrace','{'):gsub('shvoiceclosebrace','}')
+    return (text:gsub('shvoiceslot([a-z]+)',function(slot)return '{'..slot:upper()..'}'end))
+end
+
+function sh_voice.hour_word(n,genitive)
+    local last,hundred=n%10,n%100
+    if genitive then return last==1 and hundred~=11 and u8'часа' or u8'часов' end
+    return last==1 and hundred~=11 and u8'час' or last>=2 and last<=4 and (hundred<12 or hundred>14) and u8'часа' or u8'часов'
+end
+
+function sh_voice.slot_variants(slot,action,args)
+    local maximum=180
+    if slot=='N' and action and (action.id=='timer_after' or action.id=='reminder_after') and type(args)=='table' and args.max~=nil then
+        maximum=tonumber(args.max) or 180
+        if maximum~=math.floor(maximum) or maximum<60 or maximum>180 then maximum=180 end
+    end
+    local key=slot..':'..maximum
+    sh_voice.slot_cache=sh_voice.slot_cache or {}
+    if sh_voice.slot_cache[key] then return sh_voice.slot_cache[key] end
+    local out={}
+    local low,high,step=1,maximum,1
+    if slot=='H' then low,high=0,23 elseif slot=='M' then low,high,step=0,45,15 elseif slot=='V' then low,high,step=10,100,10 end
+    for n=low,high,step do
+        local seen={}
+        local choices=slot=='N' and {{'female','normal'}} or (slot=='H' or slot=='M') and {{'male','normal'},{'male','genitive'}} or {{'male','normal'}}
+        for _,choice in ipairs(choices) do
+            local word=slot=='M' and n==0 and choice[2]=='normal' and u8'ноль ноль' or sh_voice.number_form(n,choice[1],choice[2])
+            if not seen[word] then out[#out+1]={word=word,value=n,genitive=choice[2]=='genitive'};seen[word]=true end
+        end
+    end
+    sh_voice.slot_cache[key]=out;return out
+end
+
+function sh_voice.template_slots(phrase,action)
+    local slots,seen={},{}
+    for slot in phrase:gmatch('{([^}]+)}') do
+        if not ({N=true,H=true,M=true,V=true})[slot] or not action.slots[slot] then return nil,'Недопустимый параметр {'..slot..'} для действия' end
+        if not seen[slot] then seen[slot]=true;slots[#slots+1]=slot end
+    end
+    if phrase:gsub('{[NHMV]}',''):find('[{}]') then return nil,'Некорректный шаблон фразы' end
+    return slots
+end
+
+function sh_voice.render_template(phrase,values)
+    return (phrase:gsub('{([NHMV])}(%s*[^%s{}]*)',function(slot,following)
+        local v=values[slot]
+        local word=following:match('^%s*(%S+)$')
+        if slot=='N' and (word==u8'минут' or word==u8'минуты' or word==u8'минуту' or word==u8'минута') then
+            local noun=sh_timers.minute_word(v.value)
+            if noun=='минута' then noun='минуту' end
+            following=' '..u8(noun)
+        elseif slot=='H' and (word==u8'часов' or word==u8'часа' or word==u8'час') then following=' '..sh_voice.hour_word(v.value,v.genitive) end
+        return v.word..following
+    end))
+end
+
+function sh_voice.expand_template(phrase,action,limit,args)
+    phrase=sh_voice.normalize_template(phrase)
+    local slots,error_text=sh_voice.template_slots(phrase,action)
+    if not slots then return nil,error_text end
+    local result,seen,values={}, {}, {}
+    local overflow=false
+    local function visit(i)
+        if overflow then return end
+        if i>#slots then
+            if values.H and values.M and values.H.genitive~=values.M.genitive then return end
+            local text=sh_voice.render_template(phrase,values)
+            if not seen[text] then
+                if #result>=(limit or sh_voice.current_grammar_limit()) then overflow=true;return end
+                local expanded_args={};for slot,v in pairs(values) do expanded_args[action.slots[slot]]=v.value end
+                result[#result+1]={text=text,args=expanded_args};seen[text]=true
+            end
+        else
+            for _,v in ipairs(sh_voice.slot_variants(slots[i],action,args)) do values[slots[i]]=v;visit(i+1);if overflow then break end end
+        end
+    end
+    visit(1)
+    return result,nil,overflow
+end
+
+function sh_voice.validate_args(action,args,dynamic)
+    args=type(args)=='table' and args or {}
+    if action.id=='volume' then
+        local value=tonumber(args.value)
+        if value and value==value and value>=0 and value<=1 then return {value=value} end
+        return nil,'Громкость должна быть от 0 до 1'
+    end
+    for key in pairs(args) do if not action.params[key] then return nil,'Неизвестный параметр: '..tostring(key) end end
+    local out={}
+    for key,schema in pairs(action.params) do
+        local value=args[key];if value==nil and not schema.preserve_absent then value=schema.default end
+        if not (schema.preserve_absent and value==nil) then
+        if value==nil and dynamic and dynamic[key] then value=schema.min or (schema.values and schema.values[1]) end
+        if schema.type=='int' then
+            if type(value)~='number' or value~=value or value==math.huge or value==-math.huge or value~=math.floor(value)
+                or value<(schema.min or -math.huge) or value>(schema.max or math.huge)
+                or (schema.step and (value-(schema.min or 0))%schema.step~=0) then return nil,'Некорректное число: '..key end
+        elseif schema.type=='choice' then
+            local found=false;for _,candidate in ipairs(schema.values or {}) do if value==candidate then found=true;break end end
+            if not found then return nil,'Выберите значение: '..key end
+        elseif schema.type=='text' then
+            if type(value)~='string' or value:find('%z') or #value>(schema.max_length or 100)*4 then return nil,'Слишком длинный текст: '..key end
+            local _,count=value:gsub('[^\128-\191]','');if count>(schema.max_length or 100) then return nil,'Слишком длинный текст: '..key end
+        else return nil,'Неизвестный тип параметра' end
+        out[key]=value
+        end
+    end
+    return out
+end
+
+function sh_voice.default_commands()
+    local out=sh_voice.legacy_defaults()
+    for _,command in ipairs(out) do command.builtin=true end
+    for _,command in ipairs(sh_voice.extra_defaults) do out[#out+1]=sh_voice.copy(command) end
+    return out
+end
+
+function sh_voice.validate_commands(commands)
+    if type(commands)~='table' then return sh_voice.default_commands(),{'Список команд повреждён: восстановлены значения по умолчанию'} end
+    local output,errors,ids,owners={}, {}, {}, {}
+    for index,item in ipairs(commands) do
+        if index>160 then errors[#errors+1]='Разрешено не более 160 голосовых команд';break end
+        local action=type(item)=='table' and type(item.action)=='table' and sh_voice.actions[item.action.type]
+        if not action or type(item.title)~='string' or #item.title==0 or #item.title>192 or type(item.id)~='string' or #item.id>64 or ids[item.id] then
+            errors[#errors+1]='Некорректная голосовая команда';
+        else
+            ids[item.id]=true
+            local c={id=item.id,title=item.title,enabled=item.enabled==true,phrases={},action={type=item.action.type},section=item.section or action.category,builtin=item.builtin}
+            if type(item.slots)=='table' then c.slots=sh_voice.copy(item.slots) end
+            local seen,dynamic={},{}
+            for i,phrase in ipairs(type(item.phrases)=='table' and item.phrases or {}) do
+                if i>16 then errors[#errors+1]='Разрешено не более 16 фраз';break end
+                if type(phrase)~='string' or #phrase>256 then errors[#errors+1]='Некорректная фраза'
+                else
+                    phrase=sh_voice.normalize_template(phrase)
+                    local slots,problem=sh_voice.template_slots(phrase,action)
+                    if not slots then errors[#errors+1]=problem;c.enabled=false
+                    elseif phrase~='' and not seen[phrase] then
+                        if phrase==u8'подтверждаю' or phrase==u8'отмена' or phrase==u8'отбой' then errors[#errors+1]='Фраза зарезервирована для подтверждения';c.enabled=false
+                        else
+                            for _,slot in ipairs(slots) do dynamic[action.slots[slot]]=true end
+                            c.phrases[#c.phrases+1]=phrase;seen[phrase]=true
+                            local expanded,problem=sh_voice.expand_template(phrase,action,nil,item.action.args)
+                            if not expanded then errors[#errors+1]=problem;c.enabled=false else
+                                for _,entry in ipairs(expanded) do
+                                    if owners[entry.text] and owners[entry.text]~=c.id then errors[#errors+1]='Фраза или шаблон пересекается с другой командой: '..u8:decode(entry.text);c.enabled=false;break end
+                                    owners[entry.text]=c.id
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            local args,problem=sh_voice.validate_args(action,item.action.args,dynamic)
+            if not args then errors[#errors+1]=problem;c.enabled=false;c.action.args=sh_voice.copy(item.action.args or {}) else c.action.args=args end
+            if #c.phrases==0 then c.enabled=false;errors[#errors+1]='Команда без фраз выключена' end
+            output[#output+1]=c
+        end
+    end
+    return output,errors
+end
+
+function sh_voice.migrate_defaults()
+    local c=setting.voice
+    if c.defaults_version==100 then return false end
+    if c.defaults_version==nil or (type(c.defaults_version)=='number' and c.defaults_version<90) then sh_voice.migrate_defaults90() end
+    c.deleted_defaults=type(c.deleted_defaults)=='table' and c.deleted_defaults or {}
+    c.defaults_skipped=type(c.defaults_skipped)=='table' and c.defaults_skipped or {}
+    local old,new,present={},{},{}
+    for _,command in ipairs(sh_voice.defaults90_commands()) do old[command.id]=command end
+    for _,command in ipairs(sh_voice.default_commands()) do new[command.id]=command end
+    for _,command in ipairs(c.commands or {}) do
+        present[command.id]=true
+        local before,after=old[command.id],new[command.id]
+        if before and after and command.builtin~=false and command.action and
+            command.action.type==before.action.type and
+            sh_voice.same_default_value(command.phrases,before.phrases) and
+            sh_voice.same_default_value(command.action.args or {},before.action.args or {}) then
+            command.phrases=sh_voice.copy(after.phrases)
+            for i,phrase in ipairs(command.phrases) do command.phrases[i]=sh_voice.normalize_template(phrase) end
+            command.action.args=sh_voice.copy(after.action.args or {})
+            command.builtin=true
+        end
+    end
+    -- Absence is intentional: never resurrect a removed standard command.
+    for id in pairs(old) do if not present[id] then c.deleted_defaults[id]=true end end
+    c.defaults_version=100
+    return true
+end
+
+function sh_voice.commands_changed()
+    sh_voice.commands_version=(sh_voice.commands_version or 0)+1
+    sh_voice.phrase_index=nil;sh_voice.catalog=nil
+    if sh_voice.clear_confirmation then sh_voice.clear_confirmation('Команды изменены',true) end
+end
+
+function sh_voice.catalog_for(commands)
+    local dictionary=sh_voice.grammar_dictionary()
+    local budget=sh_voice.current_grammar_limit()
+    if sh_voice.catalog and sh_voice.catalog.source==commands and sh_voice.catalog.version==(sh_voice.commands_version or 0)
+        and sh_voice.catalog.dictionary==dictionary and sh_voice.catalog.budget==budget then return sh_voice.catalog end
+    local began=os.clock()
+    local out={source=commands,version=sh_voice.commands_version or 0,exact={},templates={},owners={},phrases={},seen={},skipped={},conflicts={},exact_conflicts={},deferred={},dictionary=dictionary,budget=budget,dictionary_skipped=0,dictionary_excluded={}}
+    local function add(text,entry,is_template,command)
+        out.owners[text]=out.owners[text] or {};out.owners[text][command.id]=true
+        if not command.enabled then return true end
+        if not sh_voice.grammar_word_allowed(text,dictionary) then
+            if not out.dictionary_excluded[text] then out.dictionary_excluded[text]=true;out.dictionary_skipped=out.dictionary_skipped+1 end
+            return true
+        end
+        if out.seen[text] then
+            local other=out.exact[text] or out.templates[text]
+            if other and other.command.id~=command.id then out.conflicts[text]=true end
+            if not is_template and out.exact[text] and out.exact[text].command.id~=command.id then out.exact_conflicts[text]=true end
+        elseif #out.phrases<budget-1 then out.seen[text]=true;out.phrases[#out.phrases+1]=text
+        else return false end
+        if is_template then out.templates[text]=entry else out.exact[text]=entry end
+        return true
+    end
+    -- Exact phrases get the budget first; template groups are admitted atomically.
+    for _,command in ipairs(commands or {}) do for _,phrase in ipairs(command.phrases or {}) do
+        local normalized=sh_voice.normalize_template(phrase)
+        if not normalized:find('{',1,true) then
+            if not add(normalized,{command=command,args={}},false,command) then out.skipped[#out.skipped+1]=command.id end
+        end
+    end end
+    for _,command in ipairs(commands or {}) do
+        local action=sh_voice.actions[command.action.type]
+        for _,phrase in ipairs(command.phrases or {}) do
+            local normalized=sh_voice.normalize_template(phrase)
+            if normalized:find('{',1,true) then
+                local slots,slot_error=sh_voice.template_slots(normalized,action)
+                local estimate=sh_voice.template_estimate(normalized,action,command.action.args) or (budget+1)
+                -- Rejected/disabled groups retain just the template, never hundreds of expanded strings.
+                local entries,problem,overflow
+                if not slot_error and command.enabled and estimate+#out.phrases<budget then entries,problem,overflow=sh_voice.expand_template(normalized,action,nil,command.action.args)
+                else entries={};problem=slot_error;overflow=command.enabled end
+                local need=0;for _,entry in ipairs(entries or {}) do if not out.seen[entry.text] then need=need+1 end end
+                local admit=command.enabled and not problem and not overflow and #out.phrases+need<budget
+                if not admit then
+                    out.deferred[#out.deferred+1]={command=command,phrase=normalized}
+                    if command.enabled then out.skipped[#out.skipped+1]=command.id..': '..normalized end
+                end
+                for _,entry in ipairs(entries or {}) do
+                    out.owners[entry.text]=out.owners[entry.text] or {};out.owners[entry.text][command.id]=true
+                    if admit then add(entry.text,{command=command,args=entry.args},true,command) end
+                end
+            end
+        end
+    end
+    table.sort(out.phrases);out.phrases[#out.phrases+1]='[unk]';out.json=encodeJson(out.phrases)
+    out.seconds=os.clock()-began;sh_voice.catalog=out
+    sh_voice.diag=sh_voice.diag or {};sh_voice.diag.dictionary_skipped=out.dictionary_skipped
+    return out
+end
+
+function sh_voice.match(text,commands)
+    local phrase=sh_voice.normalize(text)
+    local catalog=sh_voice.catalog_for(commands)
+    local entry=catalog.exact[phrase] or catalog.templates[phrase]
+    if catalog.exact_conflicts[phrase] or (not catalog.exact[phrase] and catalog.conflicts[phrase]) then return nil,'Фраза пересекается с другой командой' end
+    if not entry then return nil,'Не распознано' end
+    local command=sh_voice.copy(entry.command)
+    for key,value in pairs(entry.args) do command.action.args[key]=value end
+    return command
+end
+
+function sh_voice.grammar(commands)
+    return sh_voice.catalog_for(commands).json
+end
+
+function sh_voice.execute(command,ctx,confirmed)
+    if type(command)~='table' or not command.enabled or type(command.action)~='table' then return false,'Команда выключена' end
+    local action=sh_voice.actions[command.action.type]
+    if not action then return false,'Неизвестное голосовое действие' end
+    if action.risk=='confirm' and not confirmed then return false,'Требуется подтверждение' end
+    local args,problem=sh_voice.validate_args(action,command.action.args)
+    if not args then return false,problem end
+    local called,ok,message=pcall(action.run,args,ctx or {})
+    if not called then return false,'Не удалось выполнить голосовую команду' end
+    if not ok then return false,message or 'Действие недоступно' end
+    return true,message or u8:decode(command.title)
+end
+
+function sh_voice.core_tick()
+    local c=setting.voice;if not c or not c.enabled then return end
+    local catalog=sh_voice.catalog
+    if catalog and #catalog.skipped>0 and sh_voice.budget_notified~=catalog.version then
+        sh_voice.budget_notified=catalog.version
+        sh_voice.message('warning','Лимит голосовой грамматики: часть шаблонов временно неактивна. Подробности: /shvoice')
+    end
+end
+
+function sh_voice.grammar_diagnostic_text()
+    local catalog=sh_voice.catalog_for(setting.voice.commands)
+    return sh_voice.native_diagnostic_text(#catalog.phrases-1)..
+        '; каталог '..(#catalog.phrases-1)..' / '..(sh_voice.current_grammar_limit()-1)..
+        '; пропущено по словарю '..catalog.dictionary_skipped..
+        '; шаблонов по бюджету '..#catalog.skipped..
+        '; сборка '..string.format('%.3f мс',catalog.seconds*1000)
+end
+
+function sh_voice.command_phrase_index()
+    return sh_voice.catalog_for(setting.voice.commands).owners
+end
+
+function sh_voice.phrase_status(phrase,current_id)
+    local action=sh_voice.editor and sh_voice.actions[sh_voice.editor.action]
+    local normalized=sh_voice.normalize_template(phrase)
+    local entries,problem,overflow
+    if normalized:find('{',1,true) then
+        if action then entries,problem,overflow=sh_voice.expand_template(normalized,action,nil,sh_voice.editor.args) else problem='Выберите действие для шаблона' end
+    else entries={{text=sh_voice.normalize(phrase)}} end
+    local literal=normalized:gsub('{[NHMV]}','')
+    local status={missing=sh_voice.vocabulary_warnings({literal}),dictionary=type(sh_voice.vocabulary)=='table',duplicate=false,
+        template=normalized:find('{',1,true)~=nil,problem=problem,overflow=overflow,examples={},count=entries and #entries or 0}
+    local owners=sh_voice.command_phrase_index()
+    local texts={}
+    for _,entry in ipairs(entries or {}) do
+        texts[entry.text]=true
+        if #status.examples<3 then status.examples[#status.examples+1]=entry.text end
+        for owner in pairs(owners[entry.text] or {}) do if owner~=current_id then status.duplicate=true;break end end
+    end
+    -- Inactive/out-of-budget templates are checked lazily only while editing a changed phrase.
+    if not status.duplicate then for _,item in ipairs(sh_voice.catalog_for(setting.voice.commands).deferred) do
+        if item.command.id~=current_id then
+            local prefix=item.phrase:match('^(.-){') or item.phrase
+            local possible=false;for text in pairs(texts) do if text:sub(1,#prefix)==prefix then possible=true;break end end
+            if possible then for _,entry in ipairs(sh_voice.expand_template(item.phrase,sh_voice.actions[item.command.action.type],nil,item.command.action.args) or {}) do
+                if texts[entry.text] then status.duplicate=true;break end
+            end end
+        end
+        if status.duplicate then break end
+    end end
+    return status
+end
+
+function sh_voice.editor_draft()
+    local e=sh_voice.editor;if not e then return end
+    local phrases={};for _,row in ipairs(e.phrases) do if not row.removing then phrases[#phrases+1]=row.text end end
+    return {id=e.id,title=e.title,enabled=e.enabled,section=e.section,phrases=phrases,builtin=e.builtin==true,
+        action={type=e.action,args=sh_voice.copy(e.args or {})}}
+end
+
+function sh_voice.edit_command(index)
+    local command=index and setting.voice.commands[index]
+    if not command then command={id='user_'..os.time()..'_'..(#setting.voice.commands+1),title='',enabled=true,
+        section=sh_voice.section or 'music',phrases={},action={type='pause',args={}}} end
+    local e={index=index,id=command.id,title=command.title,enabled=command.enabled,section=command.section or 'music',
+        builtin=command.builtin,action=command.action.type,args=sh_voice.copy(command.action.args or {}),phrases={},serial=0}
+    for _,phrase in ipairs(command.phrases) do e.serial=e.serial+1;e.phrases[#e.phrases+1]={id=e.serial,text=phrase,progress=1} end
+    sh_voice.editor=e;e.original=encodeJson(sh_voice.editor_draft())
+    sh_voice.page='edit';sh_voice.editor_error=nil;sh_voice.editor_success=nil;sh_voice.editor_confirm=nil
+    sh_voice.editor_enter=0;sh_voice.variant_text=nil;bool_reset_tab_scroll=true
+end
+
+function sh_voice.save_command()
+    local e=sh_voice.editor;if not e then return false end
+    local draft=sh_voice.editor_draft();local phrases,seen={},{};local cleaned,normalized_changed=0,false
+    for _,phrase in ipairs(draft.phrases) do
+        local normalized=sh_voice.normalize_template(phrase)
+        normalized_changed=normalized_changed or normalized~=phrase
+        if normalized=='' or seen[normalized] then cleaned=cleaned+1 else phrases[#phrases+1]=normalized;seen[normalized]=true end
+    end
+    if #phrases==0 then sh_voice.editor_error='Добавьте хотя бы одну непустую фразу';return false end
+    draft.phrases=phrases
+    local commands=sh_voice.copy(setting.voice.commands)
+    local index=e.index or #commands+1;commands[index]=draft
+    local validated,errors=sh_voice.validate_commands(commands)
+    if #errors>0 or not validated[index] then sh_voice.editor_error=errors[1] or 'Проверьте параметры';return false end
+    setting.voice.commands=validated;e.index=index;sh_voice.commands_changed();save();sh_voice.edit_command(index)
+    sh_voice.editor_success=cleaned>0 and 'Сохранено. Пустые и повторные фразы убраны' or 'Команда сохранена'
+    if normalized_changed then sh_voice.editor_success=sh_voice.editor_success..'. Фразы нормализованы; параметры шаблонов сохранены' end
+    return true
+end
+
+sh_voice.setup_actions()
+
+function sh_voice.parameter_label(key)
+    return ({minutes='Минуты',hour='Часы',minute='Минуты',label='Название таймера',percent='Громкость',max='Максимум минут в шаблоне',station='Радиостанция',tab='Вкладка',id='ID строя'})[key] or key
+end
+
+function sh_voice.choice_label(value)
+    local group,index=tostring(value):match('^(record)_(%d+)$')
+    if not group then group,index=tostring(value):match('^(radio)_(%d+)$') end
+    if group and sh_ui.radio_names[group] then return sh_ui.radio_names[group][tonumber(index)] or tostring(value) end
+    return ({timers='Таймеры',stats='Статистика',music='Музыка',cheatsheet='Шпаргалки',help='Справка'})[value] or tostring(value)
+end
+
+function sh_voice.choice_rows(id,y,items,current,opened)
+    local progress=gui.RevealProgress(id,opened)
+    local height=math.min(252,#items*36)
+    if gui.BeginReveal(progress,y,height) then
+        imgui.SetCursorPos(imgui.ImVec2(26,y))
+        imgui.BeginChild('##'..id,imgui.ImVec2(566,height),false)
+        local row_y=0;local chosen
+        for _,item in ipairs(items) do
+            if item.heading then gui.Text(12,row_y+9,u8:decode(item.title),bold_font[1])
+            elseif sh_voice.button(id..'_'..item.id,u8:decode(item.title),0,row_y,556,30,current==item.id) then chosen=item.id end
+            row_y=row_y+36
+        end
+        imgui.SetCursorPos(imgui.ImVec2(0,row_y));imgui.Dummy(imgui.ImVec2(1,1))
+        imgui.Scroller('##'..id,img_step[1][0],img_duration[1][0],imgui.HoveredFlags.AllowWhenBlockedByActiveItem)
+        imgui.EndChild();gui.EndReveal()
+        return chosen,height*progress
+    end
+    return nil,height*progress
+end
+
+function sh_voice.editor_action(y)
+    local e=sh_voice.editor;local action=sh_voice.actions[e.action]
+    local items={}
+    for _,category in ipairs(sh_voice.categories) do
+        local added=false
+        for _,id in ipairs(sh_voice.action_order) do
+            local a=sh_voice.actions[id]
+            if a.category==category then
+                if not added then items[#items+1]={heading=true,title=sh_voice.category_titles[category]};added=true end
+                items[#items+1]={id=id,title=a.title}
+            end
+        end
+    end
+    local progress=gui.RevealProgress('SHVoiceActionList',e.action_open==true)
+    local list_height=math.min(252,#items*36)
+    new_draw(y,84+list_height*progress)
+    gui.Text(26,y+10,'Действие',bold_font[1])
+    if sh_voice.button('VoiceActionChoice',u8:decode(action.title),26,y+34,566,32,e.action_open,false,fa.ANGLE_DOWN) then e.action_open=not e.action_open end
+    local chosen,height=sh_voice.choice_rows('SHVoiceActionRows',y+76,items,e.action,e.action_open)
+    if chosen and chosen~=e.action then
+        e.action=chosen;e.args={};e.action_open=false;e.param_open=nil
+        local a=sh_voice.actions[chosen]
+        for key,schema in pairs(a.params) do e.args[key]=schema.default end
+        if chosen=='volume' then e.args.value=.5 end
+        for _,row in ipairs(e.phrases) do row.phrase_status_cache=nil end
+    elseif chosen then e.action_open=false end
+    y=y+96+height
+    action=sh_voice.actions[e.action]
+    if e.action=='volume' then
+        new_draw(y,48);gui.Text(26,y+16,'Громкость',font[3])
+        e.args.value=gui.SliderBar('##VoiceActionVolume',(e.args.value or .5)*100,0,100,280,{240,y+8.5})/100
+        gui.Text(540,y+16,math.floor(e.args.value*100+.5)..'%',font[3]);y=y+60
+    end
+    -- Stable alphabetical order; no pairs-dependent widget ID/order changes.
+    local keys={};for key in pairs(action.params) do keys[#keys+1]=key end;table.sort(keys)
+    for _,key in ipairs(keys) do
+        local schema=action.params[key];local value=e.args[key]
+        if value==nil then
+            value=schema.preserve_absent and schema.max or schema.default
+            if not schema.preserve_absent then e.args[key]=value end
+        end
+        local id='SHVoiceParam_'..e.id..'_'..e.action..'_'..key
+        if schema.type=='text' then
+            new_draw(y,84);gui.Text(26,y+10,sh_voice.parameter_label(key),bold_font[1])
+            e.args[key]=gui.InputText({34,y+46},548,value or '',id,(schema.max_length or 100)*4+1,u8'Введите значение');y=y+96
+        elseif schema.type=='choice' then
+            local options={};for _,candidate in ipairs(schema.values) do options[#options+1]={id=candidate,title=u8(sh_voice.choice_label(candidate))} end
+            local p=gui.RevealProgress(id..'_box',e.param_open==key)
+            new_draw(y,84+math.min(252,#options*36)*p);gui.Text(26,y+10,sh_voice.parameter_label(key),bold_font[1])
+            if sh_voice.button(id,sh_voice.choice_label(value),26,y+34,566,32,e.param_open==key,false,fa.ANGLE_DOWN) then e.param_open=e.param_open~=key and key or nil end
+            local selected,amount=sh_voice.choice_rows(id..'_rows',y+76,options,value,e.param_open==key)
+            if selected then e.args[key]=selected;e.param_open=nil end
+            y=y+96+amount
+        elseif schema.type=='int' then
+            new_draw(y,48);gui.Text(26,y+16,sh_voice.parameter_label(key),font[3])
+            value=value or schema.min or 0
+            if schema.max-schema.min<=1000 then
+                local next_value=gui.SliderBar('##'..id,value,schema.min,schema.max,230,{300,y+8.5})
+                local step=schema.step or 1
+                if not schema.preserve_absent or next_value~=value then
+                    e.args[key]=math.max(schema.min,math.min(schema.max,schema.min+math.floor((next_value-schema.min)/step+.5)*step))
+                end
+            else
+                if sh_timers.round_button(id..'_minus',320,y+10,fa.MINUS,value<=schema.min) then e.args[key]=math.max(schema.min,value-(schema.step or 1)) end
+                if sh_timers.round_button(id..'_plus',554,y+10,fa.PLUS,value>=schema.max) then e.args[key]=math.min(schema.max,value+(schema.step or 1)) end
+            end
+            sh_voice.center_text(schema.max-schema.min<=1000 and 557 or 450,y+24,tostring(e.args[key] or value)..(key=='percent' and '%' or ''),font[3]);y=y+60
+        end
+    end
+    return y
+end
+
+function sh_voice.template_hint(y)
+    local e=sh_voice.editor;local action=sh_voice.actions[e.action];local allowed={}
+    for _,slot in ipairs({'N','H','M','V'}) do if action.slots[slot] then allowed[#allowed+1]='{'..slot..'}' end end
+    if #allowed>0 then
+        new_draw(y,62);gui.Text(26,y+10,'Параметры фраз: '..table.concat(allowed,', '),font[3])
+        gui.TextInfo({26,y+33},{'N: 1–180 минут; H: 0–23; M: 00/15/30/45; V: 10–100%'});y=y+74
+    end
+    for _,row in ipairs(e.phrases) do
+        if not row.removing and row.text:find('{',1,true) then
+            local status=sh_voice.row_phrase_status(row,e.id)
+            new_draw(y,84)
+            gui.Text(26,y+9,status.problem or ('Шаблон: '..status.count..' фраз'..(status.overflow and ' — превышен бюджет' or '')),font[3])
+            for i,example in ipairs(status.examples) do
+                gui.TextInfo({26,y+28+(i-1)*16},{u8:decode(example)})
+            end
+            y=y+96
+        end
+    end
+    return y
+end
+
+function sh_voice.section_settings(y)
+    local c=setting.voice;local catalog=sh_voice.catalog_for(c.commands)
+    gui.Text(26,y,'Наборы команд',bold_font[1]);y=y+34
+    y=sh_voice.grammar_budget_settings(y)
+    catalog=sh_voice.catalog_for(c.commands)
+    y=sh_voice.editor_notice(y,'Грамматика: '..(#catalog.phrases-1)..' / '..(sh_voice.current_grammar_limit()-1)..'; сборка '..string.format('%.3f с',catalog.seconds),false)
+    if #catalog.skipped>0 then y=sh_voice.editor_notice(y,'Часть шаблонов неактивна: превышен бюджет грамматики',true) end
+    local pal=sh_ui.palette()
+    for _,section in ipairs(c.sections) do
+        local count,enabled,phrases=0,0,0
+        for _,command in ipairs(c.commands) do if command.section==section.id then count=count+1;phrases=phrases+#command.phrases;if command.enabled then enabled=enabled+1 end end end
+        gui.DrawBox({16,y},{586,64},cl.tab,cl.line,7,15);gui.Draw({16,y+10},{3,44},cl.def,2,15)
+        imgui.PushFont(bold_font[1]);local section_title=sh_ui.clip_text(u8:decode(section.title),365);imgui.PopFont()
+        gui.Text(30,y+10,u8:decode(section_title),bold_font[1]);gui.TextInfo({30,y+37},{'Команд: '..enabled..' / '..count..' · Шаблонов и фраз: '..phrases})
+        imgui.SetCursorPos(imgui.ImVec2(442,y+19))
+        if gui.Switch('##VoiceSectionAll'..section.id,count>0 and enabled==count) then
+            local state=enabled~=count
+            for _,command in ipairs(c.commands) do if command.section==section.id then command.enabled=state end end
+            sh_voice.commands_changed();save()
+        end
+        if sh_voice.button('VoiceSection_'..section.id,'Открыть',492,y+17,100,30) then sh_voice.open_section(section.id);return end
+        y=y+76
+    end
+    if sh_voice.section_draft~=nil then
+        new_draw(y,118);sh_voice.section_draft=gui.InputText({34,y+12},548,sh_voice.section_draft,'SHVoiceSectionTitle',256,u8'Название раздела')
+        if sh_voice.button('VoiceSectionSave','Сохранить',26,y+60,274,30) then sh_voice.add_section();return end
+        if sh_voice.button('VoiceSectionCancel','Отмена',310,y+60,282,30) then sh_voice.section_draft=nil;sh_voice.section_error=nil end
+        y=y+130;if sh_voice.section_error then y=sh_voice.editor_notice(y,sh_voice.section_error,true) end
+    else
+        if sh_voice.button('VoiceAddSection','Добавить раздел',26,y,274,30,false,false,fa.PLUS) then sh_voice.section_draft='';sh_voice.section_error=nil end
+        if sh_voice.button('VoiceResetCommands','Сбросить команды',310,y,282,30) then sh_voice.editor_confirm='reset' end
+        y=sh_voice.editor_confirmation(y+42)
+    end
+    imgui.SetCursorPos(imgui.ImVec2(16,y));imgui.Dummy(imgui.ImVec2(1,12))
+end
+
+function sh_voice.user_settings(y)
+    local c=setting.voice;local section=sh_voice.current_section()
+    if not section then sh_voice.section=nil;sh_voice.section_settings(y);return end
+    if sh_voice.button('VoiceSectionBack','Назад',26,y,100,30,false,false,fa.ANGLE_LEFT) then sh_voice.open_section(nil);return end
+    y=y+42;gui.Text(26,y,u8:decode(section.title),bold_font[1]);y=y+34
+    local pal=sh_ui.palette()
+    for i,command in ipairs(c.commands) do if command.section==section.id then
+        local action=sh_voice.actions[command.action.type]
+        gui.DrawBox({16,y},{586,64},cl.tab,cl.line,7,15);gui.Draw({16,y+10},{3,44},cl.def,2,15)
+        gui.DrawCircle({49,y+32},18,sh_ui.ui.mix(cl.tab,cl.def,.16))
+        stroi.ico(49,y+32,fa.MICROPHONE or fa.MUSIC,3,pal.tab_accent)
+        imgui.PushFont(bold_font[1]);local title=sh_ui.clip_text(u8:decode(command.title),315);local size=imgui.CalcTextSize(title)
+        imgui.SetCursorPos(imgui.ImVec2(80,y+20-size.y/2));imgui.Text(title);imgui.PopFont()
+        local summary=command.phrases[1] and u8:decode(command.phrases[1]) or 'Фразы не добавлены'
+        if #command.phrases>1 then summary=summary..'  +'..(#command.phrases-1) end
+        imgui.PushFont(font[3]);local line=sh_ui.clip_text(summary,355);local measured=imgui.CalcTextSize(line)
+        imgui.PushStyleColor(imgui.Col.Text,pal.tab_muted);imgui.SetCursorPos(imgui.ImVec2(80,y+44-measured.y/2));imgui.Text(line);imgui.PopStyleColor();imgui.PopFont()
+        if command.builtin then stroi.ico(410,y+18,fa.CHECK,1,pal.tab_muted) end
+        if action.risk=='confirm' then stroi.ico(431,y+18,fa.TRIANGLE_EXCLAMATION or fa.XMARK,1,pal.tab_accent) end
+        imgui.SetCursorPos(imgui.ImVec2(451,y+19))
+        if gui.Switch('##SHVoiceCommand'..command.id,command.enabled) then command.enabled=not command.enabled;sh_voice.commands_changed();save() end
+        if stroi.btn('voice_edit_'..command.id,492,y+17,100,30,'Изменить',nil,'soft') then sh_voice.edit_command(i);return end
+        y=y+76
+    end end
+    if sh_voice.button('VoiceAddCommand','Добавить команду',26,y,274,30,false,#c.commands>=160,fa.PLUS) then sh_voice.edit_command();return end
+    if sh_voice.button('VoiceResetCommands','Сбросить команды',310,y,282,30) then sh_voice.editor_confirm='reset' end
+    y=sh_voice.editor_confirmation(y+42)
+    imgui.SetCursorPos(imgui.ImVec2(16,y));imgui.Dummy(imgui.ImVec2(1,12))
+end
+
+-- Music/timer actions. Source UTF-8; the patch builder encodes this as CP1251.
+function sh_voice.music_snapshot()
+    return sh_radio.snapshot()
+end
+
+function sh_voice.music_stop()
+    if play.switching then return false,'Дождитесь смены трека' end
+    local snapshot = sh_voice.music_snapshot()
+    if not snapshot then return false,'Музыка не играет' end
+    set_song_status('STOP')
+    snapshot.token = mus.play_token
+    sh_radio.stopped_music = snapshot
+    return true,'Воспроизведение остановлено'
+end
+
+function sh_voice.music_play_first()
+    if play.switching then return false,'Дождитесь смены трека' end
+    if play.status == 'PAUSE' then return sh_voice.music_transport('resume') end
+    if play.status == 'PLAY' then return true,'Музыка уже играет' end
+    local snapshot = sh_radio.stopped_music
+    if not snapshot or snapshot.token ~= mus.play_token then
+        return false,'Нет сохранённого трека: сначала включите музыку в плеере'
+    end
+    if snapshot.tab == 'PLAYLIST' then playlist_playing = snapshot.playlist end
+    play_song(snapshot.track, play.repeat_track == 2, snapshot.index, snapshot.tab)
+    sh_radio.stopped_music = nil
+    return true,'Возобновляю воспроизведение'
+end
+
+function sh_voice.music_repeat(enabled)
+    if play.switching then return false,'Дождитесь смены трека' end
+    -- Existing semantics: 1 repeats the list, 2 repeats one track.
+    play.repeat_track = enabled and 2 or 0
+    if play.stream and play.tab ~= 'RECORD' and play.tab ~= 'RADIO' then
+        bass.BASS_ChannelFlags(play.stream, enabled and BASS_SAMPLE_LOOP or 0, BASS_SAMPLE_LOOP)
+    end
+    return true,enabled and 'Повтор трека включён' or 'Повтор выключен'
+end
+
+function sh_voice.music_seek(delta)
+    local ok,problem = sh_voice.music_ready()
+    if not ok then return false,problem end
+    if play.tab == 'RECORD' or play.tab == 'RADIO' or not play.len_time or play.len_time <= 0 or play.len_time == 999 then
+        return false,'Для этого потока перемотка недоступна'
+    end
+    local length = play.stream and tonumber(bass.BASS_ChannelGetLength(play.stream,BASS_POS_BYTE))
+    if not length or length <= 0 or length >= 1e15 or get_status_potok_song() == 0 then
+        return false,'Для этого потока перемотка недоступна'
+    end
+    rewind_song(math.max(0, math.min(play.len_time, (play.pos_time or 0) + delta)))
+    return true,delta > 0 and 'Перемотка на десять секунд вперёд' or 'Перемотка на десять секунд назад'
+end
+
+function sh_voice.mini_player(show)
+    setting.mini_player = show
+    windows.player[0] = show and play.status ~= 'NULL'
+    save()
+    if show and play.status == 'NULL' then return true,'Мини-плеер появится после запуска музыки' end
+    return true,show and 'Мини-плеер показан' or 'Мини-плеер скрыт'
+end
+
+function sh_voice.timer_find(paused)
+    if not paused then return sh_timers.nearest() end
+    for _,item in ipairs(sh_timers.all_rows()) do
+        if item.paused_remaining then return item end
+    end
+end
+
+function sh_voice.timer_create(minutes,label)
+    return sh_timers.create(label or 'Таймер',os.time()+minutes*60,true)
+end
+
+function sh_voice.timer_at(args)
+    local date = os.date('*t',os.time()+sh_timers.offset())
+    local target,tomorrow = sh_timers.target({hour=args.hour,min=args.minute,year=date.year,mon=date.month,day=date.day},'until')
+    if not target then return false,tomorrow end
+    local ok,problem = sh_timers.create('Таймер',target,true)
+    if not ok then return false,problem end
+    return true,tomorrow and 'Таймер запущен на завтра' or 'Таймер запущен'
+end
+
+function sh_voice.timer_control(kind)
+    local item = sh_voice.timer_find(kind == 'resume')
+    if not item then return false,kind == 'resume' and 'Таймеров на паузе нет' or 'Активных таймеров нет' end
+    if kind == 'extend' then sh_timers.extend(item.id)
+    elseif kind == 'pause' or kind == 'resume' then sh_timers.pause(item.id)
+    elseif kind == 'cancel' then sh_timers.cancel(item.id) end
+    return true,kind == 'extend' and 'К таймеру добавлено пять минут'
+        or kind == 'pause' and 'Таймер на паузе'
+        or kind == 'resume' and 'Таймер продолжен' or 'Таймер отменён'
+end
+
+function sh_voice.timer_cancel_context()
+    local snapshot = {timers={}}
+    for _,item in ipairs(setting.timers) do
+        snapshot.timers[#snapshot.timers+1] = {id=item.id,created_at=item.created_at,end_at=item.end_at,paused_remaining=item.paused_remaining}
+    end
+    return snapshot
+end
+
+function sh_voice.timer_cancel_all(ctx)
+    if #setting.timers == 0 then return false,'Таймеров нет' end
+    local snapshot = ctx and ctx.timers
+    if snapshot then
+        if #snapshot ~= #setting.timers then return false,'Набор таймеров изменился. Повторите команду' end
+        for _,expected in ipairs(snapshot) do
+            local found = false
+            for _,item in ipairs(setting.timers) do
+                if item.id == expected.id and item.created_at == expected.created_at and item.end_at == expected.end_at
+                    and item.paused_remaining == expected.paused_remaining then found=true;break end
+            end
+            if not found then return false,'Набор таймеров изменился. Повторите команду' end
+        end
+    end
+    for index=#setting.timers,1,-1 do sh_timers.cancel(setting.timers[index].id) end
+    return true,'Все таймеры отменены'
+end
+
+function sh_voice.register_music_timers()
+    sh_voice.register_action({id='music_now',title=u8'Что играет',category='music',risk='safe',run=function()
+        if not sh_ui.music_active() then return false,'Музыка не играет' end
+        local name,artist = sh_ui.music_info()
+        return true,name..(artist ~= '' and (' — '..artist) or '')
+    end})
+    for _,enabled in ipairs({true,false}) do
+        local state = enabled
+        sh_voice.register_action({id=state and 'repeat_on' or 'repeat_off',title=state and u8'Включить повтор трека' or u8'Выключить повтор',category='music',risk='safe',run=function() return sh_voice.music_repeat(state) end})
+    end
+    sh_voice.register_action({id='music_stop',title=u8'Остановить музыку',category='music',risk='safe',run=function() return sh_voice.music_stop() end})
+    sh_voice.register_action({id='music_play_first',title=u8'Включить музыку',category='music',risk='safe',run=function() return sh_voice.music_play_first() end})
+    sh_voice.register_action({id='volume_percent',title=u8'Громкость в процентах',category='music',risk='safe',params={percent={type='int',min=10,max=100,step=10,default=50}},slots={V='percent'},run=function(args) return sh_voice.music_volume(args.percent/100) end})
+    local stations = {}
+    for _,group in ipairs({'record','radio'}) do
+        for index in ipairs(sh_radio.links[group]) do stations[#stations+1] = group..'_'..index end
+    end
+    sh_voice.register_action({id='radio_station',title=u8'Включить радиостанцию',category='music',risk='safe',params={station={type='choice',default='record_1',values=stations}},run=function(args)
+        local group,index = args.station:match('^(%a+)_(%d+)$')
+        index = tonumber(index)
+        local links = group and sh_radio.links[group]
+        if not links or not links[index] then return false,'Неизвестная радиостанция' end
+        play_song(links[index],true,index,group == 'record' and 'RECORD' or 'RADIO')
+        return true,'Включаю радио '..sh_ui.radio_names[group][index]
+    end})
+    for _,direction in ipairs({'fwd','back'}) do
+        local delta = direction == 'fwd' and 10 or -10
+        sh_voice.register_action({id='seek_'..direction,title=direction == 'fwd' and u8'Перемотать вперёд на 10 секунд' or u8'Перемотать назад на 10 секунд',category='music',risk='safe',run=function() return sh_voice.music_seek(delta) end})
+    end
+    for _,show in ipairs({true,false}) do
+        local state = show
+        sh_voice.register_action({id=state and 'mini_player_show' or 'mini_player_hide',title=state and u8'Показать мини-плеер' or u8'Скрыть мини-плеер',category='music',risk='safe',run=function() return sh_voice.mini_player(state) end})
+    end
+    for _,id in ipairs({'timer_after','timer_preset','reminder_after'}) do
+        local action_id = id
+        local params = {minutes={type='int',min=1,max=180,step=1,default=5}}
+        if id == 'timer_after' or id == 'reminder_after' then params.max={type='int',min=60,max=180,step=1,default=60,preserve_absent=true} end
+        if id == 'timer_preset' then params.label={type='text',max_length=100,default=u8'Таймер'} end
+        sh_voice.register_action({id=id,title=id == 'timer_after' and u8'Таймер через N минут' or id == 'timer_preset' and u8'Таймер с названием' or u8'Напоминание через N минут',category='timers',risk='safe',params=params,slots={N='minutes'},run=function(args)
+            local label = action_id == 'reminder_after' and 'Напоминание' or action_id == 'timer_preset' and u8:decode(args.label) or 'Таймер'
+            local ok,problem = sh_voice.timer_create(args.minutes,label)
+            return ok,ok and 'Таймер запущен' or problem
+        end})
+    end
+    sh_voice.register_action({id='timer_at',title=u8'Таймер до времени',category='timers',risk='safe',params={hour={type='int',min=0,max=23,step=1,default=12},minute={type='int',min=0,max=45,step=15,default=0}},slots={H='hour',M='minute'},run=function(args) return sh_voice.timer_at(args) end})
+    sh_voice.register_action({id='timers_remaining',title=u8'Сколько до таймера',category='timers',risk='safe',run=function()
+        local item = sh_timers.nearest()
+        if not item then return false,'Активных таймеров нет' end
+        return true,item.label..': '..sh_timers.format_remaining(sh_timers.remaining(item))
+    end})
+    for _,kind in ipairs({'extend','pause','resume','cancel'}) do
+        local operation = kind
+        sh_voice.register_action({id='timer_'..kind,title=kind == 'extend' and u8'Добавить пять минут' or kind == 'pause' and u8'Приостановить таймер' or kind == 'resume' and u8'Продолжить таймер' or u8'Отменить таймер',category='timers',risk='safe',run=function() return sh_voice.timer_control(operation) end})
+    end
+    sh_voice.register_action({id='timer_cancel_all',title=u8'Отменить все таймеры',category='timers',risk='confirm',context=function() return sh_voice.timer_cancel_context() end,run=function(args,ctx) return sh_voice.timer_cancel_all(ctx) end})
+    sh_voice.register_action({id='payday_remaining',title=u8'Сколько до PayDay',category='timers',risk='safe',run=function()
+        local now = os.time()
+        local target = sh_timers.payday_next(now)
+        if not target then return false,'Не удалось определить время PayDay' end
+        return true,'До PayDay '..sh_timers.format_remaining(target-now)
+    end})
+end
+
+function sh_voice.music_timer_defaults()
+    -- Spoken aliases for the existing station names; no extra stations.
+    local spoken = {
+        record={'рекорд','мегамикс','пати двадцать четыре семь','фонк','гоп эф эм','руки вверх','дабстеп','биг хитс','органик','рашен хитс'},
+        radio={'европа плюс','ди эф эм','шансон','радио дача','дорожное','маяк','наше','лоу фай хип хоп','максимум','евродэнс девяностых'}
+    }
+    for _,command in ipairs({
+        {'music_now',u8'Что играет',{u8'что играет',u8'название трека'}},
+        {'repeat_on',u8'Включить повтор трека',{u8'включи повтор',u8'повторяй трек'}},
+        {'repeat_off',u8'Выключить повтор',{u8'выключи повтор'}},
+        {'music_stop',u8'Остановить музыку',{u8'выключи музыку',u8'останови воспроизведение'}},
+        {'music_play_first',u8'Включить музыку',{u8'включи музыку'}},
+        {'volume_max',u8'Максимальная громкость',{u8'громкость на максимум'},'volume_percent',{percent=100}},
+        {'volume_half',u8'Половина громкости',{u8'половина громкости'},'volume_percent',{percent=50}},
+        {'volume_min',u8'Минимальная громкость',{u8'минимальная громкость'},'volume_percent',{percent=10}},
+        {'seek_fwd',u8'Перемотать вперёд',{u8'перемотай на десять секунд вперёд'}},
+        {'seek_back',u8'Перемотать назад',{u8'перемотай на десять секунд назад'}},
+        {'mini_player_show',u8'Показать плеер',{u8'покажи плеер'}},
+        {'mini_player_hide',u8'Скрыть плеер',{u8'скрой плеер'}},
+        {'timer_after',u8'Таймер на N минут',{u8'таймер на {N} минут',u8'поставь таймер на {N} минут',u8'засеки {N} минут'},nil,{minutes=5,max=60}},
+        {'timer_hour',u8'Таймер на час',{u8'таймер на час'},'timer_after',{minutes=60}},
+        {'timer_half_hour',u8'Таймер на полчаса',{u8'на полчаса'},'timer_after',{minutes=30}},
+        {'timer_hour_half',u8'Таймер на полтора часа',{u8'на полтора часа'},'timer_after',{minutes=90}},
+        {'timer_at',u8'Таймер до времени',{u8'таймер до {H} часов',u8'таймер до {H} {M}'},nil,{hour=12,minute=0}},
+        {'timers_remaining',u8'Сколько до таймера',{u8'сколько осталось',u8'сколько до таймера'}},
+        {'timer_extend',u8'Добавить пять минут',{u8'добавь пять минут',u8'ещё пять минут'}},
+        {'timer_pause',u8'Приостановить таймер',{u8'таймер на паузу'}},
+        {'timer_resume',u8'Продолжить таймер',{u8'продолжи таймер'}},
+        {'timer_cancel',u8'Отменить таймер',{u8'отмени таймер',u8'сбрось таймер'}},
+        {'timer_cancel_all',u8'Отменить все таймеры',{u8'отмени все таймеры'}},
+        {'payday_remaining',u8'Сколько до PayDay',{u8'когда пейдей',u8'сколько до зарплаты'}},
+        {'reminder_after',u8'Напоминание через N минут',{u8'напомни через {N} минут'},nil,{minutes=5,max=60}}
+    }) do
+        sh_voice.add_default({id=command[1],title=command[2],enabled=true,phrases=command[3],action={type=command[4] or command[1],args=command[5] or {}}})
+    end
+    for _,group in ipairs({'record','radio'}) do
+        for index,name in ipairs(sh_ui.radio_names[group]) do
+            local phrases = {u8('включи радио '..spoken[group][index])}
+            sh_voice.add_default({id='radio_'..group..'_'..index,title=u8('Радио '..name),enabled=true,phrases=phrases,action={type='radio_station',args={station=group..'_'..index}}})
+        end
+    end
+end
+
+
+sh_voice.register_music_timers()
+sh_voice.music_timer_defaults()
+
+-- UTF-8 source; encode as CP1251 together with the host script.
+sh_voice.stats_ui = {}
+function sh_voice.stats_ui.seconds(value)
+    return type(value)=='number' and value==value and value>0 and value<math.huge and math.min(value,1e12) or 0
+end
+function sh_voice.stats_ui.stat(period,kind)
+    local s=setting.stat
+    if type(s)~='table' or type(s.cl)~='table' or type(s.afk)~='table' then return false,'Статистика недоступна' end
+    local clean,afk=0,0
+    if period=='session' then
+        if type(stat_ses)~='table' then return false,'Статистика сессии недоступна' end
+        clean,afk=sh_voice.stats_ui.seconds(stat_ses.cl),sh_voice.stats_ui.seconds(stat_ses.afk)
+    else
+        for i=1,period=='week' and 7 or 1 do
+            clean=clean+sh_voice.stats_ui.seconds(s.cl[i]);afk=afk+sh_voice.stats_ui.seconds(s.afk[i])
+        end
+    end
+    local amount=kind=='clean' and clean or kind=='afk' and afk or clean+afk
+    return true,(period=='week' and 'За последние 7 сохранённых дней: ' or period=='session' and 'За сессию: ' or 'За сегодня: ')..sh_ui.stat_format_time(amount)
+end
+function sh_voice.stats_ui.leave(target)
+    if tab=='settings' and tab_settings==26 and target~=26 and not sh_voice.leave_editor(target) then return false,'Сначала завершите редактирование голосовой команды' end
+    if tab=='settings' and tab_settings==25 and target~=25 then stroi.leave_editor() end
+    return true
+end
+function sh_voice.stats_ui.open(destination,index,title)
+    local ok,problem=sh_voice.stats_ui.leave(destination=='settings' and index or nil)
+    if not ok then return false,problem end
+    if not windows.main[0] then open_main() end
+    if not windows.main[0] then return false,'Не удалось открыть меню' end
+    tab,name_tab=destination,u8(title)
+    if index then tab_settings=index end
+    bool_reset_tab_scroll,bool_go_stat_set=true,false
+    sh_settings_search.open,sh_settings_search.focus,sh_settings_search.progress=false,false,0
+    sh_settings_search.target=nil
+    sh_settings_search.scroll_pending,sh_settings_search.sidebar_pending=false,false
+    return true
+end
+function sh_voice.stats_ui.flag(group,key,value)
+    local config=group=='hud' and setting.stat_on_screen
+        or group=='autoheal' and setting.autoheal or group=='automask' and setting.police_settings and setting.police_settings.automask
+        or group=='autoz' and setting.police_settings and setting.police_settings.auto_zm or group=='root' and setting
+    if type(config)~='table' or type(config[key])~='boolean' then return false,'Настройка недоступна' end
+    if group=='autoheal' and (setting.org<1 or setting.org>4) then return false,'Авто Heal доступен только медикам' end
+    if (group=='automask' or group=='autoz') and (setting.org<11 or setting.org>15) then return false,'Функция доступна только полиции' end
+    config[key]=value
+    if group=='hud' and key=='func' then windows.stat[0]=value end
+    if group=='autoz' then sh_voice.refresh_auto_z(true);if not value then auto_z_state.range=false end end
+    save()
+    return true
+end
+function sh_voice.stats_ui.add(id,title,category,risk,enabled,phrases,run,params,slots,args)
+    sh_voice.register_action{id=id,title=u8(title),category=category,risk=risk,params=params or {},slots=slots,run=run}
+    local encoded={};for i,p in ipairs(phrases) do encoded[i]=u8(p) end
+    sh_voice.add_default{id=id,title=u8(title),enabled=enabled,phrases=encoded,action={type=id,args=args or {}}}
+end
+sh_voice.stats_ui.add('norm_remaining','Сколько до нормы','stats','safe',true,{'сколько до нормы','сколько осталось до нормы'},function()
+    if not setting.stat_norm or not setting.stat_norm.enabled then return false,'Норма онлайна не включена' end
+    local d=sh_ui.norm_data();return true,d.text..string.format(' (%d%%)',math.floor(d.progress*100+.5))
+end)
+sh_voice.stats_ui.add('norm_done','Выполнена ли норма','stats','safe',true,{'норма выполнена','выполнил ли я норму'},function()
+    if not setting.stat_norm or not setting.stat_norm.enabled then return false,'Норма онлайна не включена' end
+    local d=sh_ui.norm_data()
+    return true,d.complete and ('Да. Сверх нормы: '..sh_ui.stat_format_time(math.max(0,d.played-d.target))) or ('Нет. '..d.text)
+end)
+sh_voice.stats_ui.add('online_today','Онлайн за сегодня','stats','safe',true,{'мой онлайн','сколько я наиграл'},function()
+    local s=setting.stat
+    if not s or type(s.cl)~='table' or type(s.afk)~='table' then return false,'Статистика недоступна' end
+    local clean,afk=sh_voice.stats_ui.seconds(s.cl[1]),sh_voice.stats_ui.seconds(s.afk[1])
+    return true,'Чистый: '..sh_ui.stat_format_time(clean)..'; АФК: '..sh_ui.stat_format_time(afk)..'; всего: '..sh_ui.stat_format_time(clean+afk)
+end)
+sh_voice.stats_ui.add('online_week','Онлайн за неделю','stats','safe',true,{'онлайн за неделю'},function()
+    return sh_voice.stats_ui.stat('week',setting.stat_norm and setting.stat_norm.include_afk and 'total' or 'clean')
+end)
+sh_voice.stats_ui.add('time_now','Текущее время','stats','safe',true,{'который час','покажи время'},function()
+    return true,os.date('%H:%M:%S',os.time()+(tonumber(setting.time_offset) or 0)*3600)
+end)
+for _,item in ipairs({
+    {'stat_hud','hud','func','статистику','stats'},
+    {'time_hud','root','time_hud','часы','ui'}
+}) do
+    for _,value in ipairs({true,false}) do
+        local id,group,key,label,category,state=item[1],item[2],item[3],item[4],item[5],value
+        local title=(state and 'Показать ' or 'Скрыть ')..label
+        sh_voice.stats_ui.add(id..(state and '_show' or '_hide'),title,category,'safe',true,{(state and 'покажи ' or 'скрой ')..label},function()
+            return sh_voice.stats_ui.flag(group,key,state)
+        end)
+    end
+end
+for _,item in ipairs({{'autoheal','autoheal','func','автолечение'}, {'automask','automask','func','автомаску'},
+    {'autojack','root','auto_jack','автоджек'}, {'autoz','autoz','func','авто зет'}}) do
+    for _,value in ipairs({true,false}) do
+        local id,group,key,label,state=item[1],item[2],item[3],item[4],value
+        local title=(state and 'Включить ' or 'Выключить ')..label
+        sh_voice.stats_ui.add(id..(state and '_on' or '_off'),title,'automation','confirm',false,{(state and 'включи ' or 'выключи ')..label},function()
+            local ok,problem=sh_voice.stats_ui.flag(group,key,state)
+            if not ok then return false,problem end
+            if group=='autoz' and state and sh_voice.auto_z_conflict then return true,'Авто /z включено. Конфликт клавиши: выберите другую комбинацию в настройках голоса' end
+            return true,title
+        end)
+    end
+end
+sh_voice.stats_ui.tabs={timers={'reminder','Таймеры'},stats={'stat','Статистика'},music={'music','Музыка'},cheatsheet={'shpora','Шпаргалки'},help={'help','Помощь'}}
+sh_voice.stats_ui.add('open_tab','Открыть вкладку','ui','safe',true,{'открой таймеры'},function(args)
+    local target=args and sh_voice.stats_ui.tabs[args.tab]
+    if not target then return false,'Выберите вкладку' end
+    return sh_voice.stats_ui.open(target[1],nil,target[2])
+end,{tab={type='choice',values={'timers','stats','music','cheatsheet','help'},default='timers'}},nil,{tab='timers'})
+for _,item in ipairs({{'stats','открой статистику'},{'music','открой музыку'},{'cheatsheet','открой шпаргалки'},{'help','открой справку'}}) do
+    sh_voice.add_default{id='open_tab_'..item[1],title=u8(item[2]),enabled=true,phrases={u8(item[2])},action={type='open_tab',args={tab=item[1]}}}
+end
+sh_voice.stats_ui.add('open_main','Открыть скрипт','ui','safe',true,{'открой скрипт','открой настройки'},function()
+    if not windows.main[0] then open_main() end
+    if not windows.main[0] then return false,'Не удалось открыть меню' end
+    return true
+end)
+sh_voice.stats_ui.add('close_main','Закрыть окно скрипта','ui','safe',true,{'закрой окно скрипта'},function()
+    local ok,problem=sh_voice.stats_ui.leave(nil);if not ok then return false,problem end
+    windows.main[0]=false;return true
+end)
+sh_voice.stats_ui.add('help','Список голосовых команд','ui','safe',true,{'что ты умеешь','список команд'},function()
+    return sh_voice.stats_ui.open('settings',26,'Главное')
+end)
+for _,item in ipairs({{'White','theme_white','белая тема'},{'Black','theme_dark','тёмная тема'}}) do
+    local value,id,title=item[1],item[2],item[3]
+    sh_voice.stats_ui.add(id,title,'ui','safe',true,{title},function()
+        if setting.cl~=value then change_design(value);save() end
+        return true
+    end)
+end
+sh_voice.stats_ui.add('rp_stop','Остановить отыгровку','rp','safe',false,{'останови отыгровку','стоп отыгровка'},function()
+    if thread:status()=='dead' and #command_queue==0 then return false,'Нет активной отыгровки' end
+    sh_roleplay.handle_stop();return true
+end)
+sh_voice.stats_ui.add('rp_continue','Продолжить отыгровку','rp','safe',false,{'продолжай отыгровку','дальше отыгровка'},function()
+    if not sh_roleplay.waiting or thread:status()=='dead' then return false,'Нет отыгровки, ожидающей продолжения' end
+    sh_roleplay.handle_continue();return true
+end)
+function sh_voice.stats_ui.stroi_signature(f)
+    local parts={tostring(f)}
+    for _,items in ipairs({f.actions or {},f.timers or {},f.orgs or {}}) do
+        parts[#parts+1]='/'..#items
+        for _,item in ipairs(items) do
+            local value=tostring(type(item)=='table' and item.text or item)
+            parts[#parts+1]=#value..':'..value
+        end
+    end
+    return table.concat(parts,'|')
+end
+sh_voice.stats_ui.add('stroi_start','Запустить строй по ID','rp','confirm',false,{'запусти строй'},function(args,ctx)
+    local id=args and args.id
+    if type(id)~='number' or id%1~=0 then return false,'Укажите ID строя' end
+    if not sampIsLocalPlayerSpawned() then return false,'Дождитесь спавна' end
+    if not stroi.cfg().func then return false,'Умный строй выключен' end
+    local f=stroi.find(id)
+    if not f then return false,'Строй с этим ID не найден' end
+    if not ctx or ctx.id~=id or ctx.org~=setting.org or ctx.server~=table.concat({sampGetCurrentServerAddress()}, ':')
+        or ctx.definition~=sh_voice.stats_ui.stroi_signature(f) then return false,'Условия запуска строя изменились. Повторите команду' end
+    if not stroi.has_org(f,setting.org) then return false,'Этот строй недоступен вашей организации' end
+    if stroi.run.active then return false,'Строй уже запущен' end
+    if not f.actions or not f.actions[1] or #stroi.lines(f.actions[1].text)==0 then return false,'Первое действие строя пустое' end
+    stroi.start(id);return stroi.run.active==true
+end,{id={type='int',min=1,max=2147483647,default=1}},nil,{id=1})
+sh_voice.actions.stroi_start.context=function(args)
+    local f=args and stroi.find(args.id)
+    if not f then return false,'Строй с этим ID не найден' end
+    return {id=args.id,org=setting.org,server=table.concat({sampGetCurrentServerAddress()}, ':'),definition=sh_voice.stats_ui.stroi_signature(f)}
+end
+sh_voice.stats_ui.add('stroi_stop','Остановить строй','rp','confirm',false,{'останови строй'},function(args,ctx)
+    if not stroi.run.active then return false,'Строй не запущен' end
+    if not ctx or ctx.run~=tostring(stroi.run) or ctx.id~=stroi.run.id or ctx.org~=setting.org
+        or ctx.server~=table.concat({sampGetCurrentServerAddress()}, ':') then return false,'Текущий строй изменился. Повторите команду' end
+    stroi.stop();return true
+end)
+sh_voice.actions.stroi_stop.context=function()
+    if not stroi.run.active then return false,'Строй не запущен' end
+    return {run=tostring(stroi.run),id=stroi.run.id,org=setting.org,server=table.concat({sampGetCurrentServerAddress()}, ':')}
+end
+sh_voice.stats_ui.add('screenshot_time','Время и скриншот','rp','safe',false,{'сделай скриншот'},function()
+    print_scr_time();return true
+end)
+
+function sh_ui.luminance(c)
+    local function linear(v)
+        v=math.max(0,math.min(1,v))
+        return v<=0.04045 and v/12.92 or ((v+0.055)/1.055)^2.4
+    end
+    return 0.2126*linear(c.x)+0.7152*linear(c.y)+0.0722*linear(c.z)
+end
+function sh_ui.contrast(a,b)
+    local x,y=sh_ui.luminance(a),sh_ui.luminance(b)
+    return (math.max(x,y)+0.05)/(math.min(x,y)+0.05)
+end
+function sh_ui.composite(foreground,background,alpha)
+    return sh_ui.ui.mix(background,foreground,alpha)
+end
+function sh_ui.contrast_ink(background)
+    local black,white=imgui.ImVec4(0,0,0,1),imgui.ImVec4(1,1,1,1)
+    return sh_ui.contrast(black,background)>=sh_ui.contrast(white,background) and black or white
+end
+function sh_ui.readable_color(preferred,background,minimum,alpha)
+    alpha=alpha or 1
+    local black,white=imgui.ImVec4(0,0,0,1),imgui.ImVec4(1,1,1,1)
+    local function score(ink)
+        local worst=math.huge
+        for _,backdrop in ipairs({black,white}) do
+            local surface=sh_ui.composite(background,backdrop,alpha)
+            local rendered=sh_ui.composite(ink,surface,alpha)
+            worst=math.min(worst,sh_ui.contrast(rendered,surface))
+        end
+        return worst
+    end
+    if score(preferred)>=minimum then return preferred end
+    local target=score(black)>=score(white) and black or white
+    if score(target)<minimum then return target end
+    local low,high=0,1
+    for _=1,18 do
+        local middle=(low+high)/2
+        if score(sh_ui.ui.mix(preferred,target,middle))>=minimum then high=middle else low=middle end
+    end
+    return sh_ui.ui.mix(preferred,target,high)
+end
+
+
+
+
+
+
+function sh_ui.fit_font(text, face, scale, available)
+    imgui.SetWindowFontScale(scale)
+    imgui.PushFont(face)
+    local size = imgui.CalcTextSize(u8(text))
+    if size.x > available and size.x > 0 then
+        imgui.SetWindowFontScale(scale * available / size.x)
+        size = imgui.CalcTextSize(u8(text))
+    end
+    return size
+end
+
+
+
+
+
+
+
+
+
+
+
+function sh_ui.stat_format_time(seconds)
+    local days = math.floor(seconds / 86400)
+    local hours = math.floor((seconds % 86400) / 3600)
+    local minutes = math.floor((seconds % 3600) / 60)
+    local secs = seconds % 60
+    if days > 0 then
+        return string.format('%02d д. %02d ч. %02d мин. %02d сек.',
+            days, hours, minutes, secs)
+    end
+    return string.format('%02d ч. %02d мин. %02d сек.', hours, minutes, secs)
+end
+
+function sh_ui.stat_format_date()
+    local weekdays = {'Воскресенье', 'Понедельник', 'Вторник', 'Среда',
+        'Четверг', 'Пятница', 'Суббота'}
+    local months = {'января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
+        'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'}
+    local current_time = os.date('*t')
+    return weekdays[current_time.wday] .. ', ' .. current_time.day
+        .. ' ' .. months[current_time.month]
+end
+
+function sh_ui.stat_rows(include_norm)
+    local flags, rows = setting.stat_on_screen, {}
+    if flags.current_time then rows[#rows + 1] = {kind = 'time', text = os.date('%H:%M:%S')} end
+    if flags.current_date then rows[#rows + 1] = {kind = 'date', text = sh_ui.stat_format_date()} end
+    for _, item in ipairs({
+        {'day', 'Чистый за день: ', setting.stat.cl[1]},
+        {'afk', 'АФК за день: ', setting.stat.afk[1]},
+        {'all', 'Всего за день: ', setting.stat.cl[1] + setting.stat.afk[1]},
+        {'ses_day', 'Чистый за сессию: ', stat_ses.cl},
+        {'ses_afk', 'АФК за сессию: ', stat_ses.afk},
+        {'ses_all', 'Всего за сессию: ', stat_ses.all}
+    }) do
+        if flags[item[1]] then
+            rows[#rows + 1] = {
+                kind = 'value',
+                text = item[2] .. sh_ui.stat_format_time(item[3])
+            }
+        end
+    end
+    if include_norm ~= false and flags.norm and setting.stat_norm.enabled then
+        rows[#rows + 1] = {kind = 'value', text = sh_ui.norm_data().text}
+    end
+    return rows
+end
+
+function sh_ui.foreign_cursor(allow_main)
+    return (not allow_main and windows.main[0]) or windows.fast[0] or windows.shpora[0] or windows.action[0]
+        or windows.smart_su[0] or windows.smart_ticket[0]
+        or stroi.moving or is_mini_player_pos or change_pos_onstat
+        or scene_active or scene_edit_pos or off_scene or camhack_active
+        or edit_key or edit_cmd
+        or (sh_ui.browser_busy and sh_ui.browser_busy())
+        or (pos_new_memb and pos_new_memb:status() ~= 'dead')
+end
+
+
+function sh_ui.music_active()
+    return play and (play.status == 'PLAY' or play.status == 'PAUSE')
+end
+
+function sh_ui.music_info()
+    local info = type(play.info) == 'table' and play.info or {}
+    if play.tab == 'RECORD' then
+        return sh_ui.radio_names.record[play.i] or 'Record', 'Record'
+    elseif play.tab == 'RADIO' then
+        return sh_ui.radio_names.radio[play.i] or 'Радио', 'Radio'
+    end
+    local name = type(info.name) == 'string' and info.name ~= '' and info.name or 'Без названия'
+    return name, type(info.artist) == 'string' and info.artist or ''
+end
+
+
+
+function sh_ui.clip_text(text, width)
+    local encoded = u8(tostring(text or ''))
+    if imgui.CalcTextSize(encoded).x <= width then return encoded end
+    local raw = tostring(text or '')
+    while #raw > 0 and imgui.CalcTextSize(u8(raw .. '...')).x > width do
+        raw = raw:sub(1, -2)
+    end
+    return raw ~= '' and u8(raw .. '...') or ''
+end
+
+
+
+
+function sh_ui.music_allowed(action)
+    if not sh_ui.music_active() then return false end
+    if action == 'pause' then return true end
+    if play.switching then return false end
+    if play.tab == 'RECORD' or play.tab == 'RADIO' then return false end
+    return action == 'next' or (action == 'back' and (tonumber(play.i) or 0) > 1)
+end
+
+function sh_ui.set_volume(value)
+    value = math.max(0, math.min(1, value))
+    if value ~= play.volume then
+        play.volume = value
+        volume_song(play.volume)
+    end
+end
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+function sh_ui.palette()
+    local cache=sh_ui.palette_cache
+    if cache then
+        local same=true
+        for key,c in pairs(cache.sources) do
+            local current=cl[key]
+            if c.x~=current.x or c.y~=current.y or c.z~=current.z or c.w~=current.w then same=false;break end
+        end
+        if same then return cache end
+    end
+    local mix=sh_ui.ui.mix
+    local black,white=imgui.ImVec4(0,0,0,1),imgui.ImVec4(1,1,1,1)
+    local dark=sh_ui.luminance(imgui.ImVec4(0.10,0.10,0.10,1))
+    local adapt=math.max(0,math.min(1,(sh_ui.luminance(cl.main)-dark)/0.04))
+    adapt=adapt*adapt*(3-2*adapt)
+    local p={text=cl.text,text_muted=cl.text,accent=cl.def,line=cl.line}
+    p.accent_text=sh_ui.contrast_ink(cl.def)
+    p.tab_accent_text=mix(white,p.accent_text,adapt)
+    p.tab_text=mix(cl.text,sh_ui.readable_color(cl.text,cl.tab,4.7),adapt)
+    p.key_green=sh_ui.readable_color(imgui.ImVec4(0.30,0.85,0.38,1),cl.tab,4.5)
+    p.tab_muted=mix(cl.text,sh_ui.readable_color(mix(cl.text,cl.tab,0.25),cl.tab,4.7),adapt)
+    p.tab_error=mix(imgui.ImVec4(1,0.35,0.35,1),sh_ui.readable_color(imgui.ImVec4(1,0.35,0.35,1),cl.tab,4.7),adapt)
+    p.tab_item_active=mix(imgui.ImVec4(0.20,0.20,0.20,1),imgui.ImVec4(0.78,0.78,0.78,1),adapt)
+    p.tab_item_hovered=mix(imgui.ImVec4(0.24,0.24,0.24,1),imgui.ImVec4(0.83,0.83,0.83,1),adapt)
+    p.tab_line=mix(cl.line,sh_ui.readable_color(cl.line,cl.tab,3.4),adapt)
+    p.tab_accent=mix(cl.def,sh_ui.readable_color(cl.def,cl.bg,4.7),adapt)
+    p.tab_progress=mix(cl.def,sh_ui.readable_color(p.tab_accent,p.tab_line,3.4),adapt)
+    p.progress_accent=p.tab_progress
+    p.stat_date=mix(imgui.ImVec4(1,0.58,0,1),sh_ui.readable_color(imgui.ImVec4(1,0.58,0,1),cl.tab,3.4),adapt)
+    local value=mix(imgui.ImVec4(39/255,150/255,67/255,1),sh_ui.readable_color(imgui.ImVec4(39/255,150/255,67/255,1),cl.tab,4.7),adapt)
+    p.stat_value_hex=string.format('{%02X%02X%02X}',math.floor(value.x*255+0.5),math.floor(value.y*255+0.5),math.floor(value.z*255+0.5))
+    p.fade=function(alpha)return alpha+(1-alpha)*adapt end
+    p.sources={}
+    for _,key in ipairs({'main','tab','text','bg','line','def'}) do
+        local c=cl[key];p.sources[key]=imgui.ImVec4(c.x,c.y,c.z,c.w)
+    end
+    sh_ui.palette_cache=p
+    return p
+end
+
+function sh_ui.notify(kind,text,duration_ms)
+    local color=({info=0x73B7FF,success=0x55CC77,warning=0xFFAD42,error=0xFF5345})[kind] or 0x73B7FF
+    if setting.cef_notif then cefnotig('[SH] '..text,duration_ms or 4500)
+    else sampAddChatMessage('[SH] '..text,color) end
+end
+
+function sh_ui.norm_panel(y,width)
+    local pal=sh_ui.palette()
+    local c=setting.stat_norm
+    local right=16+width-41
+    new_draw(y,35)
+    gui.Text(26,y+9,'Норма онлайна',font[3])
+    imgui.SetCursorPos(imgui.ImVec2(right,y+4))
+    if gui.Switch('##SHStatNormEnabled',c.enabled) then c.enabled=not c.enabled;save() end
+    local progress=gui.RevealProgress('online_norm_details',c.enabled)
+    if gui.BeginReveal(progress,y+47,208,width+16) then
+        local top=y+47
+        new_draw(top,208)
+        for _,row in ipairs({36,72,108,144}) do gui.DrawLine({16,top+row},{16+width,top+row},cl.line) end
+        gui.Text(26,top+10,'Норма в часах',font[3])
+        local hours=gui.SliderBar('##SHStatNormHours',c.hours,0.5,24,math.min(220,width-320),{230,top+6.5})
+        hours=math.max(0.5,math.min(24,math.floor(hours*2+0.5)/2))
+        if hours~=c.hours then c.hours=hours;sh_ui.norm_dirty=true end
+        gui.Text(16+width-100,top+10,string.format('%.1f ч',c.hours),font[3])
+        gui.Text(26,top+46,'Период: '..(c.period=='day' and 'день' or 'неделя'),font[3])
+        if gui.Button(u8'День##SHNormDay',{230,top+41},{105,27}) and c.period~='day' then c.period='day';save() end
+        if gui.Button(u8'Неделя##SHNormWeek',{345,top+41},{105,27}) and c.period~='week' then c.period='week';save() end
+        for i,item in ipairs({{'Считать АФК','include_afk'},{'Уведомлять о выполнении','notify'}}) do
+            gui.Text(26,top+82+(i-1)*36,item[1],font[3])
+            imgui.SetCursorPos(imgui.ImVec2(right,top+77+(i-1)*36))
+            if gui.Switch('##SHNorm_'..item[2],c[item[2]]) then c[item[2]]=not c[item[2]];save() end
+        end
+        local data=sh_ui.norm_data()
+        gui.Text(26,top+154,data.text,font[3])
+        gui.Draw({26,top+185},{width-20,5},pal.tab_line,2,15)
+        if data.progress>0 then gui.Draw({26,top+185},{(width-20)*data.progress,5},pal.tab_progress,2,15) end
+        gui.EndReveal()
+    end
+    if sh_ui.norm_dirty and not imgui.IsAnyItemActive() then save();sh_ui.norm_dirty=false end
+    imgui.SetCursorPos(imgui.ImVec2(16,y+35+220*progress))
+    imgui.Dummy(imgui.ImVec2(width,12))
+end
+
+function sh_ui.timer_card(scale,w,h,icon,label,text,progress,color)
+    local dl,origin=imgui.GetWindowDrawList(),imgui.GetWindowPos()
+    local first,last=imgui.ImVec2(origin.x+1,origin.y+1),imgui.ImVec2(origin.x+w-1,origin.y+h-1)
+    dl:AddRectFilled(first,last,imgui.GetColorU32Vec4(cl.tab),7,15)
+    dl:AddRect(first,last,imgui.GetColorU32Vec4(cl.line),7,15,1)
+    imgui.PushFont(fa_font[2]);local size=imgui.CalcTextSize(icon);imgui.PopFont()
+    gui.FaText(12*scale,(h-size.y)/2,icon,fa_font[2],cl.def)
+    gui.Text(44*scale,6*scale,label,font[2])
+    local numeric=text:match('^[%d:]+$')~=nil
+    local face=numeric and bold_font[2] or bold_font[1]
+    local pixels=(numeric and 26 or 18)*scale
+    local function measure(value)return face:CalcTextSizeA(pixels,1000000,0,value)end
+    local bounds=measure(u8(text))
+    if numeric then
+        local slot=measure('8').x
+        for i=1,#text do
+            local char=text:sub(i,i);local size=measure(char)
+            dl:AddTextFontPtr(face,pixels,
+                imgui.ImVec2(origin.x+44*scale+(i-1)*slot+(slot-size.x)/2,origin.y+h-8*scale-bounds.y),
+                imgui.GetColorU32Vec4(color),char)
+        end
+    else
+        dl:AddTextFontPtr(face,pixels,
+            imgui.ImVec2(origin.x+44*scale,origin.y+h-8*scale-bounds.y),imgui.GetColorU32Vec4(color),u8(text))
+    end
+    gui.Draw({8*scale,h-4*scale},{w-16*scale,2*scale},cl.line,1,15)
+    progress=math.max(0,math.min(1,progress))
+    if progress>0 then gui.Draw({8*scale,h-4*scale},{(w-16*scale)*progress,2*scale},cl.def,1,15) end
+end
+
+--> [SH-PayDay] Независимое уведомление PayDay
+function sh_timers.payday_state()
+    local c=setting.payday
+    if not c or not c.enabled then return end
+    local now=os.time()
+    local event=sh_timers.payday_next(now)
+    local left=event and event-now
+    if left and left>0 and left<=(tonumber(c.minutes) or 5)*60 then return left end
+end
+
+function sh_timers.payday_tick()
+    -- This notification has its own HUD; never enqueue a modal reminder.
+    sh_timers.payday_remaining=sh_timers.payday_state()
+end
+
+function sh_timers.payday_settings(y)
+    local c=setting.payday
+    local p=gui.RevealProgress('payday_hud_settings',c.enabled)
+    new_draw(y,35+84*p)
+    gui.Text(26,y+9,'Обратный отсчёт перед PayDay',font[3])
+    imgui.SetCursorPos(imgui.ImVec2(561,y+4))
+    if gui.Switch('##PaydayEnabled',c.enabled) then c.enabled=not c.enabled;save() end
+    if gui.BeginReveal(p,y+35,84) then
+        gui.DrawLine({16,y+35},{602,y+35},cl.line)
+        gui.Text(26,y+46,'Показывать за',font[3])
+        if sh_timers.round_button('##PaydayMinus',414,y+42,fa.MINUS,c.minutes<=1)then c.minutes=math.max(1,c.minutes-1);save()end
+        local text=tostring(c.minutes)..' '..sh_timers.minute_word(c.minutes)
+        imgui.PushFont(font[3]);local size=imgui.CalcTextSize(u8(text));imgui.PopFont()
+        gui.Text(498-size.x/2,y+55-size.y/2,text,font[3])
+        if sh_timers.round_button('##PaydayPlus',554,y+42,fa.PLUS,c.minutes>=29)then c.minutes=math.min(29,c.minutes+1);save()end
+        gui.DrawLine({16,y+75},{602,y+75},cl.line)
+        gui.Text(26,y+86,'Положение уведомления',font[3])
+        if gui.Button(u8'Изменить...##PaydayPosition',{492,y+81},{100,25})then sh_timers.payday_move()end
+        gui.EndReveal()
+    end
+    imgui.SetCursorPos(imgui.ImVec2(16,y+35+84*p));imgui.Dummy(imgui.ImVec2(1,12))
+end
+
+function sh_timers.payday_move()
+    if sh_timers.payday_moving then return end
+    lua_thread.create(function()
+        local c=setting.payday
+        local old=c.pos and {x=c.pos.x,y=c.pos.y}
+        sh_timers.payday_moving=true;windows.main[0]=false
+        sampSetCursorMode(4)
+        sh_ui.notify('info','Переместите уведомление PayDay. ЛКМ — сохранить, Esc — отменить.')
+        wait(200)
+        while sh_timers.payday_moving do
+            wait(0)
+            if isPauseMenuActive() or not sampIsLocalPlayerSpawned() then c.pos=old;break end
+            local x,y=getCursorPos()
+            c.pos={x=math.max(124,math.min(sx-124,x)),y=math.max(34,math.min(sy-34,y))}
+            if isKeyJustPressed(VK_ESCAPE)then c.pos=old;break end
+            if isKeyJustPressed(VK_LBUTTON)then save();break end
+        end
+        sh_timers.payday_moving=false;sampSetCursorMode(0)
+    end)
+end
+
+--> [SH-SMI]
+SMI = (function()
+-- Standalone UTF-8 module; no MoonLoader/mimgui dependency or global writes.
+local SMI = {}
+function SMI.boundary(text, pos)
+    pos = math.max(0, math.min(#text, math.floor(tonumber(pos) or 0)))
+    while pos > 0 and pos < #text and text:byte(pos + 1) >= 128 and text:byte(pos + 1) < 192 do pos = pos - 1 end
+    return pos
+end
+function SMI.new(opts)
+    opts = opts or {}
+    return {text='', cursor=0, selection_start=0, selection_end=0, active=false,
+        history={}, history_limit=math.max(1, tonumber(opts.history_limit) or 100)}
+end
+function SMI.select(state, cursor, first, last)
+    state.cursor=SMI.boundary(state.text,cursor)
+    state.selection_start=SMI.boundary(state.text, first or state.cursor)
+    state.selection_end=SMI.boundary(state.text, last or state.cursor)
+end
+function SMI.set_text(state, text)
+    assert(type(text)=='string', 'text must be UTF-8 string')
+    state.text=text
+    SMI.select(state,#text)
+end
+function SMI.insert(state, text)
+    assert(type(text)=='string','insert must be UTF-8 string')
+    local a,b=state.selection_start,state.selection_end
+    a,b=SMI.boundary(state.text,math.min(a,b)),SMI.boundary(state.text,math.max(a,b))
+    if a==b then a=SMI.boundary(state.text,state.cursor);b=a end
+    state.text=state.text:sub(1,a)..text..state.text:sub(b+1)
+    SMI.select(state,a+#text)
+    return state.text
+end
+function SMI.clear(state) SMI.set_text(state,'') end
+function SMI.backspace(state)
+    if state.selection_start~=state.selection_end then return SMI.insert(state,'') end
+    local b=SMI.boundary(state.text,state.cursor)
+    SMI.select(state,b,SMI.boundary(state.text,b-1),b)
+    return SMI.insert(state,'')
+end
+function SMI.copy_all(state) return SMI.insert(state,assert(state.ad,'no active ad').text) end
+function SMI.copy_fragment(state, first, last)
+    local text=assert(state.ad,'no active ad').text
+    local a,b=math.min(first,last),math.max(first,last)
+    return SMI.insert(state,text:sub(SMI.boundary(text,a)+1,SMI.boundary(text,b)))
+end
+function SMI.history_add(state, original, edited)
+    if type(original)~='string' or type(edited)~='string' or edited:match('^%s*$') then return false end
+    for i=#state.history,1,-1 do
+        if state.history[i].text==original then table.remove(state.history,i) end
+    end
+    table.insert(state.history,1,{text=original,my_text=edited})
+    while #state.history>state.history_limit do table.remove(state.history) end
+    return true
+end
+function SMI.history_save(state, encode)
+    local ok,result=pcall(encode,state.history)
+    if ok and type(result)=='string' then return result end
+    return nil,'history encode failed'
+end
+function SMI.history_load(state, json, decode)
+    local ok,rows=pcall(decode,json)
+    if not ok or type(rows)~='table' then return nil,'invalid history JSON' end
+    -- Validate before replacing a usable history.
+    for key,row in pairs(rows) do
+        if type(key)~='number' or key%1~=0 or key<1 or key>#rows or type(row)~='table'
+            or type(row.text)~='string' or type(row.my_text)~='string' then return nil,'invalid history row' end
+    end
+    state.history={}
+    for i=#rows,1,-1 do SMI.history_add(state,rows[i].text,rows[i].my_text) end
+    return true
+end
+function SMI.parse_dialog(dialog_id,title,text,resolve_id)
+    if type(title)~='string' or type(text)~='string' or not title:find('\208\160\208\181\208\180\208\176\208\186\209\130\208\184\209\128\208\190\208\178\208\176\208\189\208\184\208\181',1,true) then return nil end
+    local nick,message
+    for line in text:gmatch('[^\r\n]+') do
+        local clean=line:gsub('{%x%x%x%x%x%x}','')
+        nick=nick or clean:match('^\208\158\208\177\209\138\209\143\208\178\208\187\208\181\208\189\208\184\208\181 \208\190\209\130 \208\188\208\176\209\128\208\186\208\181\209\130\208\190\208\187\208\190\208\179\208\176 (.-) %(\208\177\208\184\208\183\208\189\208\181\209\129')
+            or clean:match('^\208\158\208\177\209\138\209\143\208\178\208\187\208\181\208\189\208\184\208\181 \208\190\209\130 \209\128\209\131\208\186\208\190\208\178\208\190\208\180\209\129\209\130\208\178\208\176 \209\129\209\130\209\128\208\176\209\133\208\190\208\178\208\190\208\185 \208\186\208\190\208\188\208\191\208\176\208\189\208\184\208\184 (.-),')
+            or clean:match('^\208\158\208\177\209\138\209\143\208\178\208\187\208\181\208\189\208\184\208\181 \208\190\209\130 (.-),')
+        if line:find('\208\161\208\190\208\190\208\177\209\137\208\181\208\189\208\184\208\181:',1,true) then message=clean:match('\208\161\208\190\208\190\208\177\209\137\208\181\208\189\208\184\208\181:%s*(.+)') end
+    end
+    if not nick or not message then return nil end
+    local raw_nick,id=nick:match('^(.-)%[(%d+)%]$')
+    nick=raw_nick or nick
+    id=tonumber(id)
+    if not id and resolve_id then id=resolve_id(nick) end
+    return {dialog_id=dialog_id,nick=nick,id=id,text=message}
+end
+function SMI.open(state,ad)
+    assert(type(ad)=='table' and type(ad.text)=='string','invalid advertisement')
+    state.ad=ad;state.active=true;state.skip_dialog=false;SMI.clear(state)
+end
+function SMI.decide(state,action,reason)
+    if not state.active or not state.ad then return nil,'no active advertisement' end
+    local response={dialog_id=state.ad.dialog_id,listitem=0,button=0,text=''}
+    if action=='publish' then
+        if state.text:match('^%s*$') then return nil,'empty advertisement' end
+        response.button=1;response.text=state.text
+        SMI.history_add(state,state.ad.text,state.text)
+    elseif action=='reject' then
+        response.text=reason or state.text
+        if response.text:match('^%s*$') then response.text='\208\157\208\176\209\128\209\131\209\136\208\181\208\189\208\184\208\181 \208\191\209\128\208\176\208\178\208\184\208\187 \208\191\208\190\208\180\208\176\209\135\208\184 \208\190\208\177\209\138\209\143\208\178\208\187\208\181\208\189\208\184\208\185.' end
+    elseif action=='skip' then
+        -- Source: /mm opens next dialog; cancel it, then request /newsredak.
+        response.command='/mm';response.defer=true;response.skip=true;state.skip_dialog=true
+    else return nil,'unknown decision' end
+    state.active=false;SMI.clear(state)
+    return response
+end
+function SMI.commands_for_org(org, decode, encode)
+    local result={}
+    local tags={[16]='\208\161\208\156\208\152 \208\155\208\161',[17]='\208\161\208\156\208\152 \208\155\208\146',[18]='\208\161\208\156\208\152 \208\161\208\164'}
+    for i,json in ipairs(SMI.command_json) do
+        local cmd=decode(json)
+        cmd.var={{name='smi_tag',value=tags[tonumber(org)] or '\208\161\208\156\208\152'}}
+        result[i]=encode(cmd)
+    end
+    return result
+end
+function SMI.draw(ctx)
+    assert(type(ctx)=='table' and type(ctx.render)=='function' and type(ctx.state)=='table', 'draw requires adapter render and state')
+    return ctx.render(SMI,ctx.state)
+end
+SMI.panels={{["id"]="transactions",["items"]={{["text"]="\208\154\209\131\208\191\208\187\209\142"},{["text"]="\208\159\209\128\208\190\208\180\208\176\208\188"},{["text"]="\208\158\208\177\208\188\208\181\208\189\209\143\209\142"},{["text"]="\208\161\208\180\208\176\208\188 \208\178 \208\176\209\128\208\181\208\189\208\180\209\131"},{["text"]="\208\144\209\128\208\181\208\189\208\180\209\131\209\142"}},["title"]="\208\158\208\191\208\181\209\128\208\176\209\134\208\184\208\184",["per_row"]=5},{["id"]="abbreviations",["items"]={{["text"]="\208\176/\209\129",["tooltip"]="\208\144\208\186\209\129\208\181\209\129\209\129\209\131\208\176\209\128"},{["text"]="\208\190/\208\191",["tooltip"]="\208\158\208\180\208\181\208\182\208\180\208\176 \208\191\208\190\209\136\208\184\208\178\208\176 (\209\129\208\186\208\184\208\189)"},{["text"]="\208\184/\209\130",["tooltip"]="\208\161\208\190\208\186\209\128\208\176\209\137\208\181\208\189\208\184\208\181 \194\171\208\184/\209\130\194\187"},{["text"]="\209\128/\209\129",["tooltip"]="\208\160\208\181\209\129\209\131\209\128\209\129(\209\139)"},{["text"]="\208\176/\208\188",["tooltip"]="\208\144\208\178\209\130\208\190\208\188\208\190\208\177\208\184\208\187\209\140"},{["text"]="\208\188/\209\134",["tooltip"]="\208\156\208\190\209\130\208\190\209\134\208\184\208\186\208\187"},{["text"]="\208\179/\209\132",["tooltip"]="\208\161\208\190\208\186\209\128\208\176\209\137\208\181\208\189\208\184\208\181 \194\171\208\179/\209\132\194\187"},{["text"]="\208\178/\209\130",["tooltip"]="\208\146\208\190\208\183\208\180\209\131\209\136\208\189\209\139\208\185 \209\130\209\128\208\176\208\189\209\129\208\191\208\190\209\128\209\130"},{["text"]="\209\129/\208\188",["tooltip"]="\208\161\208\190\208\186\209\128\208\176\209\137\208\181\208\189\208\184\208\181 \194\171\209\129/\208\188\194\187"},{["text"]="\208\178/\209\129",["tooltip"]="\208\146\208\181\208\187\208\190\209\129\208\184\208\191\208\181\208\180"},{["text"]="\208\187/\208\180",["tooltip"]="\208\146\208\190\208\180\208\189\209\139\208\185 \209\130\209\128\208\176\208\189\209\129\208\191\208\190\209\128\209\130/\208\187\208\190\208\180\208\190\209\135\208\189\209\139\208\185 \209\130\209\128\208\176\208\189\209\129\208\191\208\190\209\128\209\130"},{["text"]="\208\189/\208\183",["tooltip"]="\208\157\208\190\208\188\208\181\209\128\208\189\208\190\208\185 \208\183\208\189\208\176\208\186"},{["text"]="\208\177/\208\183",["tooltip"]="\208\161\208\190\208\186\209\128\208\176\209\137\208\181\208\189\208\184\208\181 \194\171\208\177/\208\183\194\187"},{["text"]="\208\191/\208\188",["tooltip"]="\208\159\208\176\209\128\208\186\208\190\208\178\208\190\209\135\208\189\208\190\208\181 \208\188\208\181\209\129\209\130\208\190"},{["text"]="\208\187/\208\190",["tooltip"]="\208\161\208\190\208\186\209\128\208\176\209\137\208\181\208\189\208\184\208\181 \194\171\208\187/\208\190\194\187"},{["text"]="\208\180/\209\130",["tooltip"]="\208\148\208\181\209\130\208\176\208\187\209\140 \209\130\209\142\208\189\208\184\208\189\208\179\208\176"},{["text"]="\208\191/\209\130",["tooltip"]="\208\164\209\131\208\187\208\187 \209\130\209\142\208\189\208\184\208\189\208\179 (\208\191\208\190\208\187\208\189\209\139\208\185 \209\130\209\142\208\189\208\184\208\189\208\179-\208\186\208\190\208\188\208\191\208\187\208\181\208\186\209\130)"},{["text"]="\208\188/\209\132",["tooltip"]="\208\161\208\190\208\186\209\128\208\176\209\137\208\181\208\189\208\184\208\181 \194\171\208\188/\209\132\194\187"},{["text"]="\209\135/\208\180",["tooltip"]="\208\161\208\190\208\186\209\128\208\176\209\137\208\181\208\189\208\184\208\181 \194\171\209\135/\208\180\194\187"},{["text"]="\208\178/\208\190",["tooltip"]="\208\161\208\190\208\186\209\128\208\176\209\137\208\181\208\189\208\184\208\181 \194\171\208\178/\208\190\194\187"},{["text"]="\208\191/\208\191",["tooltip"]="\208\145\208\184\208\183\208\189\208\181\209\129/\208\191\209\128\208\181\208\180\208\191\209\128\208\184\209\143\209\130\208\184\208\181"},{["text"]="\208\180/\208\186",["tooltip"]="\208\148\208\190\208\188 \208\189\208\176 \208\186\208\190\208\187\208\181\209\129\208\176\209\133"},{["text"]="\208\190/\208\180",["tooltip"]="\208\158\208\177\209\138\208\181\208\186\209\130 \208\180\208\187\209\143 \208\180\208\190\208\188\208\176/\208\177\208\184\208\183\208\189\208\181\209\129\208\176"},{["text"]="\208\179./\208\180.",["tooltip"]="\208\147\208\190\209\128\208\190\208\180/\208\180\208\181\209\128\208\181\208\178\208\189\209\143 (\209\132\208\190\209\128\208\188\208\176\209\130 \208\179.\208\157\208\176\208\183\208\178\208\176\208\189\208\184\208\181 | \208\180.\208\157\208\176\208\183\208\178\208\176\208\189\208\184\208\181)"},{["text"]="\208\179/\209\130",["tooltip"]="\208\147\209\128\209\131\208\183\208\190\208\178\208\190\208\185 \209\130\209\128\208\176\208\189\209\129\208\191\208\190\209\128\209\130"},{["text"]="\208\187/\209\130",["tooltip"]="\208\158\209\133\209\128\208\176\208\189\208\189\208\184\208\186 (\208\187\208\184\209\135\208\189\209\139\208\185 \209\130\208\181\208\187\208\190\209\133\209\128\208\176\208\189\208\184\209\130\208\181\208\187\209\140)"},{["text"]="\209\129/\208\191",["tooltip"]="\208\161\208\186\208\187\208\176\208\180\209\129\208\186\208\190\208\181 \208\191\208\190\208\188\208\181\209\137\208\181\208\189\208\184\208\181"},{["text"]="\209\130/\209\132",["tooltip"]="\208\162\208\181\208\187\208\181\209\132\208\190\208\189"},{["text"]="\209\130/\209\129",["tooltip"]="\208\162\209\128\208\176\208\189\209\129\208\191\208\190\209\128\209\130\208\189\208\190\208\181 \209\129\209\128\208\181\208\180\209\129\209\130\208\178\208\190 (\208\181\209\129\208\187\208\184 \209\129\208\190\208\188\208\189\208\181\208\178\208\176\208\181\209\130\208\181\209\129\209\140 \208\178 \208\178\208\184\208\180\208\181 \209\130\209\128\208\176\208\189\209\129\208\191\208\190\209\128\209\130\208\176)"}},["title"]="\208\161\208\190\208\186\209\128\208\176\209\137\208\181\208\189\208\184\209\143",["per_row"]=4},{["id"]="categories",["items"]={{["text"]="\208\150\208\184\208\187\209\140\209\145",["tooltip"]="\208\158\209\130\208\186\209\128\209\139\208\178\208\176\208\181\209\130 \209\129\208\191\208\184\209\129\208\190\208\186 \209\132\208\190\209\128\208\188\209\131\208\187\208\184\209\128\208\190\208\178\208\190\208\186 \208\182\208\184\208\187\209\140\209\143."},{["text"]="\208\155\208\190\208\186\208\176\209\134\208\184\208\184",["tooltip"]="\208\158\209\130\208\186\209\128\209\139\208\178\208\176\208\181\209\130 \209\129\208\191\208\184\209\129\208\190\208\186 \208\179\208\190\209\128\208\190\208\180\208\190\208\178, \208\180\208\181\209\128\208\181\208\178\208\181\208\189\209\140 \208\184 \208\190\209\128\208\179\208\176\208\189\208\184\208\183\208\176\209\134\208\184\208\185."},{["text"]="\208\156\208\176\209\128\208\186\208\184",["tooltip"]="\208\158\209\130\208\186\209\128\209\139\208\178\208\176\208\181\209\130 \208\191\208\190\208\184\209\129\208\186 \208\191\208\190 \208\180\208\190\209\129\209\130\209\131\208\191\208\189\209\139\208\188 \208\188\208\176\209\128\208\186\208\176\208\188 \209\130\209\128\208\176\208\189\209\129\208\191\208\190\209\128\209\130\208\176."},{["text"]="\208\145\208\184\208\183\208\189\208\181\209\129\209\139",["tooltip"]="\208\158\209\130\208\186\209\128\209\139\208\178\208\176\208\181\209\130 \209\129\208\191\208\184\209\129\208\190\208\186 \208\178\208\184\208\180\208\190\208\178 \208\177\208\184\208\183\208\189\208\181\209\129\208\176."},{["text"]="\208\157\208\176\208\177\208\190\209\128\209\139",["tooltip"]="\208\158\209\130\208\186\209\128\209\139\208\178\208\176\208\181\209\130 \209\136\208\176\208\177\208\187\208\190\208\189\209\139 \208\189\208\176\208\177\208\190\209\128\208\176 \208\178 \208\190\209\128\208\179\208\176\208\189\208\184\208\183\208\176\209\134\208\184\209\142 \208\184\208\187\208\184 \209\129\208\181\208\188\209\140\209\142."}},["title"]="\208\154\208\176\209\130\208\181\208\179\208\190\209\128\208\184\208\184",["per_row"]=5},{["id"]="prices",["items"]={{["text"]="\208\166\208\181\208\189\208\176:",["tooltip"]="\208\146\209\129\209\130\208\176\208\178\208\187\209\143\208\181\209\130 \208\188\208\181\209\130\208\186\209\131 \209\134\208\181\208\189\209\139."},{["text"]="\208\166\208\181\208\189\208\176 \208\183\208\176 \209\136\209\130:",["tooltip"]="\208\146\209\129\209\130\208\176\208\178\208\187\209\143\208\181\209\130 \209\134\208\181\208\189\209\131 \208\183\208\176 \209\136\209\130\209\131\208\186\209\131."},{["text"]="\208\148\208\190\208\179\208\190\208\178\208\190\209\128\208\189\208\176\209\143",["tooltip"]="\208\163\208\186\208\176\208\183\209\139\208\178\208\176\208\181\209\130 \208\180\208\190\208\179\208\190\208\178\208\190\209\128\208\189\209\131\209\142 \209\134\208\181\208\189\209\131."},{["text"]="\208\145\209\142\208\180\208\182\208\181\209\130:",["tooltip"]="\208\146\209\129\209\130\208\176\208\178\208\187\209\143\208\181\209\130 \208\188\208\181\209\130\208\186\209\131 \208\177\209\142\208\180\208\182\208\181\209\130\208\176."},{["text"]="\208\161\208\178\208\190\208\177\208\190\208\180\208\189\209\139\208\185",["tooltip"]="\208\163\208\186\208\176\208\183\209\139\208\178\208\176\208\181\209\130 \209\129\208\178\208\190\208\177\208\190\208\180\208\189\209\139\208\185 \208\177\209\142\208\180\208\182\208\181\209\130."}},["title"]="\208\166\208\181\208\189\208\176",["per_row"]=5},{["id"]="digits",["items"]={{["text"]="1"},{["text"]="2"},{["text"]="3"},{["text"]="4"},{["text"]="5"},{["text"]="6"},{["text"]="7"},{["text"]="8"},{["text"]="9"},{["text"]="."},{["text"]="0"},{["text"]=","},{["text"]="\209\129 \208\179\209\128\208\176\208\178\208\184\209\128\208\190\208\178\208\186\208\190\208\185 +"}},["title"]="\208\166\208\184\209\132\209\128\209\139",["per_row"]=5},{["id"]="symbols",["items"]={{["text"]="$"},{["text"]="\""},{["text"]="\209\130\209\139\209\129."},{["text"]="\208\188\208\187\208\189"},{["text"]="\208\188\208\187\209\128\208\180"}},["title"]="\208\161\208\184\208\188\208\178\208\190\208\187\209\139",["per_row"]=5}}
+SMI.categories={["recruitment"]={{["text"]="\208\159\209\128\208\190\209\133\208\190\208\180\208\184\209\130 \209\129\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181 \208\178 \208\190\209\128\208\179\208\176\208\189\208\184\208\183\208\176\209\134\208\184\209\142 \"\". \208\150\208\180\209\145\208\188 \208\178 \209\133\208\190\208\187\208\187\208\181",["tooltip"]="\208\168\208\176\208\177\208\187\208\190\208\189 \208\190\208\177\209\138\209\143\208\178\208\187\208\181\208\189\208\184\209\143 \208\190 \209\129\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\184 \208\178 \208\190\209\128\208\179\208\176\208\189\208\184\208\183\208\176\209\134\208\184\209\142."},{["text"]="\208\152\208\180\209\145\209\130 \208\189\208\176\208\177\208\190\209\128 \208\178 \209\132\209\131\209\130\208\177\208\190\208\187\209\140\208\189\209\139\208\185 \208\186\208\187\209\131\208\177 \"\". \208\150\208\180\209\145\208\188 \208\189\208\176 \209\130\208\181\209\128\209\128\208\184\209\130\208\190\209\128\208\184\208\184 \208\186\208\187\209\131\208\177\208\176",["tooltip"]="\208\168\208\176\208\177\208\187\208\190\208\189 \208\189\208\176\208\177\208\190\209\128\208\176 \208\178 \209\132\209\131\209\130\208\177\208\190\208\187\209\140\208\189\209\139\208\185 \208\186\208\187\209\131\208\177."},{["text"]="\208\159\209\128\208\190\209\133\208\190\208\180\208\184\209\130 \209\129\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181 \208\178 \208\186\208\190\209\128\208\191\208\190\209\128\208\176\209\134\208\184\209\142 \"\". \208\159\209\128\208\190\209\129\209\140\208\177\208\176 \209\129\208\178\209\143\208\183\208\176\209\130\209\140\209\129\209\143",["tooltip"]="\208\168\208\176\208\177\208\187\208\190\208\189 \208\190\208\177\209\138\209\143\208\178\208\187\208\181\208\189\208\184\209\143 \208\190 \209\129\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\184 \208\178 \208\186\208\190\209\128\208\191\208\190\209\128\208\176\209\134\208\184\209\142."},{["text"]="\208\152\209\137\209\131 \209\129\208\178\208\190\208\184\209\133 \208\180\208\176\208\187\209\140\208\189\208\184\209\133 \209\128\208\190\208\180\209\129\209\130\208\178\208\181\208\189\208\189\208\184\208\186\208\190\208\178. \208\159\209\128\208\190\209\129\209\140\208\177\208\176 \209\129\208\178\209\143\208\183\208\176\209\130\209\140\209\129\209\143",["tooltip"]="\208\168\208\176\208\177\208\187\208\190\208\189 \208\191\208\190\208\184\209\129\208\186\208\176 \208\180\208\176\208\187\209\140\208\189\208\184\209\133 \209\128\208\190\208\180\209\129\209\130\208\178\208\181\208\189\208\189\208\184\208\186\208\190\208\178."},{["text"]="\208\160\208\176\208\183\208\178\208\184\209\130\208\176\209\143 \209\129\208\181\208\188\209\140\209\143 \"\" \208\184\209\137\208\181\209\130 \208\180\208\176\208\187\209\140\208\189\208\184\209\133 \209\128\208\190\208\180\209\129\209\130\208\178\208\181\208\189\208\189\208\184\208\186\208\190\208\178. \208\159\209\128\208\190\209\129\209\140\208\177\208\176 \209\129\208\178\209\143\208\183\208\176\209\130\209\140\209\129\209\143",["tooltip"]="\208\168\208\176\208\177\208\187\208\190\208\189 \208\191\208\190\208\184\209\129\208\186\208\176 \209\128\208\190\208\180\209\129\209\130\208\178\208\181\208\189\208\189\208\184\208\186\208\190\208\178 \208\190\209\130 \209\129\208\181\208\188\209\140\208\184."},{["text"]="\208\161\208\181\208\188\209\140\209\143 \"\" \208\184\209\137\208\181\209\130 \208\180\208\176\208\187\209\140\208\189\208\184\209\133 \209\128\208\190\208\180\209\129\209\130\208\178\208\181\208\189\208\189\208\184\208\186\208\190\208\178. \208\159\209\128\208\190\209\129\209\140\208\177\208\176 \209\129\208\178\209\143\208\183\208\176\209\130\209\140\209\129\209\143",["tooltip"]="\208\168\208\176\208\177\208\187\208\190\208\189 \208\191\208\190\208\184\209\129\208\186\208\176 \209\128\208\190\208\180\209\129\209\130\208\178\208\181\208\189\208\189\208\184\208\186\208\190\208\178 \208\190\209\130 \209\129\208\181\208\188\209\140\208\184."}},["housing"]={{["text"]="\208\180\208\190\208\188 \208\178",["tooltip"]="\208\157\208\176\209\135\208\176\208\187\208\190 \209\132\208\190\209\128\208\188\209\131\208\187\208\184\209\128\208\190\208\178\208\186\208\184 \208\190\208\177\209\138\209\143\208\178\208\187\208\181\208\189\208\184\209\143 \208\190 \208\180\208\190\208\188\208\181 \208\178 \208\179\208\190\209\128\208\190\208\180\208\181/\208\180\208\181\209\128\208\181\208\178\208\189\208\181."},{["text"]="\208\180\208\190\208\188 \209\129 \208\191\208\190\208\180\208\178\208\176\208\187\208\190\208\188 \208\178",["tooltip"]="\208\157\208\176\209\135\208\176\208\187\208\190 \209\132\208\190\209\128\208\188\209\131\208\187\208\184\209\128\208\190\208\178\208\186\208\184 \208\190 \208\180\208\190\208\188\208\181 \209\129 \208\191\208\190\208\180\208\178\208\176\208\187\208\190\208\188."},{["text"]="\208\180\208\190\208\188 \209\129 \208\179\208\176\209\128\208\176\208\182\208\190\208\188 \208\178",["tooltip"]="\208\157\208\176\209\135\208\176\208\187\208\190 \209\132\208\190\209\128\208\188\209\131\208\187\208\184\209\128\208\190\208\178\208\186\208\184 \208\190 \208\180\208\190\208\188\208\181 \209\129 \208\179\208\176\209\128\208\176\208\182\208\190\208\188."},{["text"]="\208\180\208\190\208\188 \209\129 \208\179\208\176\209\128\208\176\208\182\208\190\208\188 \208\184 \208\191\208\190\208\180\208\178\208\176\208\187\208\190\208\188 \208\178",["tooltip"]="\208\157\208\176\209\135\208\176\208\187\208\190 \209\132\208\190\209\128\208\188\209\131\208\187\208\184\209\128\208\190\208\178\208\186\208\184 \208\190 \208\180\208\190\208\188\208\181 \209\129 \208\179\208\176\209\128\208\176\208\182\208\190\208\188 \208\184 \208\191\208\190\208\180\208\178\208\176\208\187\208\190\208\188."},{["text"]="\208\180\208\190\208\188 \208\189\208\176 \208\186\208\190\208\187\209\145\209\129\208\176\209\133",["tooltip"]="\208\164\208\190\209\128\208\188\209\131\208\187\208\184\209\128\208\190\208\178\208\186\208\176 \208\190 \208\180\208\190\208\188\208\181 \208\189\208\176 \208\186\208\190\208\187\209\145\209\129\208\176\209\133."},{["text"]="\208\186\208\178\208\176\209\128\209\130\208\184\209\128\209\131 \208\178",["tooltip"]="\208\157\208\176\209\135\208\176\208\187\208\190 \209\132\208\190\209\128\208\188\209\131\208\187\208\184\209\128\208\190\208\178\208\186\208\184 \208\190\208\177\209\138\209\143\208\178\208\187\208\181\208\189\208\184\209\143 \208\190 \208\186\208\178\208\176\209\128\209\130\208\184\209\128\208\181."}},["locations"]={{["text"]="\208\179. \208\155\208\190\209\129-\208\161\208\176\208\189\209\130\208\190\209\129."},{["text"]="\208\179. \208\161\208\176\208\189-\208\164\208\184\208\181\209\128\209\128\208\190."},{["text"]="\208\179. \208\155\208\176\209\129-\208\146\208\181\208\189\209\130\209\131\209\128\208\176\209\129."},{["text"]="\208\179. \208\144\209\128\208\183\208\176\208\188\208\176\209\129."},{["text"]="\208\179. \208\173\208\180\208\190\208\178\208\190."},{["text"]="\208\187\209\142\208\177\208\190\208\185 \209\130\208\190\209\135\208\186\208\181 \209\136\209\130\208\176\209\130\208\176."},{["text"]="\208\187\209\142\208\177\208\190\208\185 \209\130\208\190\209\135\208\186\208\181 \208\190\208\186\209\128\209\131\208\179\208\176."},{["text"]="\208\190\208\191\208\176\209\129\208\189\208\190\208\188 \209\128\208\176\208\185\208\190\208\189\208\181."},{["text"]="\208\180. \208\159\208\176\208\187\208\190\208\188\208\184\208\189\208\190 \208\154\209\128\208\184\208\186."},{["text"]="\208\180. \208\160\208\181\208\180 \208\154\208\176\209\131\208\189\209\130\209\128\208\184."},{["text"]="\208\180. \208\156\208\190\208\189\209\130\208\179\208\190\208\188\208\181\209\128\208\184."},{["text"]="\208\180. \208\155\208\176\209\129 \208\145\208\176\209\128\208\176\208\189\208\186\208\176\209\129."},{["text"]="\208\180. \208\144\208\189\208\179\208\181\208\187 \208\159\208\181\208\185\208\189."},{["text"]="\208\180. \208\173\208\187\209\140 \208\154\208\181\208\177\209\128\208\176\208\180\208\190\209\129."},{["text"]="\208\180. \208\155\208\176\209\129 \208\159\208\176\208\185\209\129\208\176\208\180\208\176\209\129."},{["text"]="\208\180. \208\162\209\140\208\181\209\128\209\128\208\176 \208\160\208\190\208\177\208\176\208\180\208\176."},{["text"]="\208\180. \208\145\208\187\209\131\208\145\208\181\209\128\209\128\208\184."},{["text"]="\208\191. \208\145\208\176\209\130\209\139\209\128\208\181\208\178\208\190."},{["text"]="\208\159\208\190\208\187\208\184\209\134\208\184\209\143 \208\155\208\161"},{["text"]="\208\159\208\190\208\187\208\184\209\134\208\184\209\143 \208\155\208\146"},{["text"]="\208\159\208\190\208\187\208\184\209\134\208\184\209\143 \208\161\208\164"},{["text"]="\208\159\208\190\208\187\208\184\209\134\208\184\209\143 \208\146\208\161"},{["text"]="\208\158\208\177\208\187\208\176\209\129\209\130\208\189\208\176\209\143 \208\191\208\190\208\187\208\184\209\134\208\184\209\143"},{["text"]="\208\159\208\190\208\187\208\184\209\134\208\184\209\143 \208\190\208\186\209\128\209\131\208\179\208\176"},{["text"]="\208\147\208\190\209\128\208\190\208\180\209\129\208\186\208\176\209\143 \208\191\208\190\208\187\208\184\209\134\208\184\209\143"},{["text"]="\208\164\208\145\208\160"},{["text"]="\208\164\208\161\208\145"},{["text"]="\208\154\208\162\208\166"},{["text"]="\208\144\209\128\208\188\208\184\209\143 \208\155\208\161"},{["text"]="\208\144\209\128\208\188\208\184\209\143 \208\161\208\164"},{["text"]="\208\144\209\128\208\188\208\184\209\143"},{["text"]="\208\162\209\142\209\128\209\140\208\188\208\176 \209\129\209\130\209\128\208\190\208\179\208\190\208\179\208\190 \209\128\208\181\208\182\208\184\208\188\208\176"},{["text"]="TV \209\129\209\130\209\131\208\180\208\184\209\143"},{["text"]="TV \209\129\209\130\209\131\208\180\208\184\209\143 \208\155\208\161"},{["text"]="TV \209\129\209\130\209\131\208\180\208\184\209\143 \208\155\208\146"},{["text"]="TV \209\129\209\130\209\131\208\180\208\184\209\143 \208\161\208\164"},{["text"]="TV \209\129\209\130\209\131\208\180\208\184\209\143 \208\146\208\161"},{["text"]="\208\157\208\190\208\178\208\190\209\129\209\130\208\189\208\190\208\181 \208\176\208\179\208\181\208\189\209\130\209\129\209\130\208\178\208\190"},{["text"]="\208\145\208\190\208\187\209\140\208\189\208\184\209\134\208\176 \208\155\208\161"},{["text"]="\208\145\208\190\208\187\209\140\208\189\208\184\209\134\208\176 \208\155\208\146"},{["text"]="\208\145\208\190\208\187\209\140\208\189\208\184\209\134\208\176 \208\161\208\164"},{["text"]="\208\145\208\190\208\187\209\140\208\189\208\184\209\134\208\176 \208\146\208\161"},{["text"]="\208\145\208\190\208\187\209\140\208\189\208\184\209\134\208\176 \208\148\208\182\208\181\209\132\209\132\208\181\209\128\209\129\208\190\208\189"},{["text"]="\208\145\208\190\208\187\209\140\208\189\208\184\209\134\208\176 \208\190\208\186\209\128\209\131\208\179\208\176"},{["text"]="\208\147\208\190\209\128\208\190\208\180\209\129\208\186\208\176\209\143 \208\177\208\190\208\187\209\140\208\189\208\184\209\134\208\176"},{["text"]="\208\159\209\128\208\176\208\178\208\184\209\130\208\181\208\187\209\140\209\129\209\130\208\178\208\190"},{["text"]="\208\161\209\131\208\180"},{["text"]="\208\166\208\181\208\189\209\130\209\128 \208\187\208\184\209\134\208\181\208\189\208\183\208\184\209\128\208\190\208\178\208\176\208\189\208\184\209\143"},{["text"]="\208\159\208\190\208\182\208\176\209\128\208\189\209\139\208\185 \208\180\208\181\208\191\208\176\209\128\209\130\208\176\208\188\208\181\208\189\209\130"},{["text"]="\208\161\209\130\209\128\208\176\209\133\208\190\208\178\208\176\209\143 \208\186\208\190\208\188\208\191\208\176\208\189\208\184\209\143"},{["text"]="\208\160\209\131\209\129\209\129\208\186\208\176\209\143 \208\188\208\176\209\132\208\184\209\143"},{["text"]="Yakuza"},{["text"]="La Cosa Nostra"},{["text"]="Warlock MC"},{["text"]="Tierra Robada Bikers"},{["text"]="\208\163\208\186\209\128\208\176\208\184\208\189\209\129\208\186\208\176\209\143 \208\188\208\176\209\132\208\184\209\143"},{["text"]="\208\154\208\176\208\178\208\186\208\176\208\183\209\129\208\186\208\176\209\143 \208\188\208\176\209\132\208\184\209\143"},{["text"]="Grove Street"},{["text"]="Los Santos Vagos"},{["text"]="East Side Ballas"},{["text"]="Varrios Los Aztecas"},{["text"]="The Rifa"},{["text"]="Night Wolves"}},["businesses"]={{["text"]="\208\144\208\151\208\161"},{["text"]="\208\146\208\190\208\180\208\189\208\176\209\143 \208\144\208\151\208\161"},{["text"]="\208\145\208\176\209\128"},{["text"]="\208\158\209\130\208\181\208\187\209\140"},{["text"]="\208\151\208\176\208\186\209\131\209\129\208\190\209\135\208\189\208\176\209\143"},{["text"]="\208\155\208\176\209\128\208\181\208\186 \209\129 \209\131\208\187\208\184\209\135\208\189\208\190\208\185 \208\181\208\180\208\190\208\185"},{["text"]="\208\156\208\176\208\179\208\176\208\183\208\184\208\189 24 \208\189\208\176 7"},{["text"]="\208\144\208\188\209\131\208\189\208\184\209\134\208\184\209\143"},{["text"]="\208\144\208\178\209\130\208\190\208\188\208\176\209\129\209\130\208\181\209\128\209\129\208\186\208\176\209\143"},{["text"]="\208\161\208\162\208\158"},{["text"]="\208\156\208\176\208\179\208\176\208\183\208\184\208\189 \209\130\209\142\208\189\208\184\208\189\208\179\208\176"},{["text"]="\208\144\209\128\208\181\208\189\208\180\208\176 \209\130\209\128\208\176\208\189\209\129\208\191\208\190\209\128\209\130\208\176"},{["text"]="\208\156\208\176\208\179\208\176\208\183\208\184\208\189 \208\176\208\186\209\129\208\181\209\129\209\129\209\131\208\176\209\128\208\190\208\178"},{["text"]="\208\156\208\176\208\179\208\176\208\183\208\184\208\189 \208\190\208\180\208\181\208\182\208\180\209\139"},{["text"]="\208\164\208\181\209\128\208\188\208\176"},{["text"]="\208\144\208\178\209\130\208\190\209\128\209\139\208\189\208\190\208\186"},{["text"]="\208\144\208\178\209\130\208\190\208\188\208\190\208\185\208\186\208\176"},{["text"]="\208\161\208\176\208\187\208\190\208\189 \209\130\209\128\208\181\208\185\208\187\208\181\209\128\208\190\208\178"},{["text"]="\208\162\208\181\208\187\208\181\209\132\208\190\208\189\208\189\208\176\209\143 \208\186\208\190\208\188\208\191\208\176\208\189\208\184\209\143"},{["text"]="\208\160\208\181\208\186\208\187\208\176\208\188\208\189\209\139\208\181 \208\177\208\176\208\189\208\189\208\181\209\128\209\139"},{["text"]="\208\162\208\181\208\187\208\181\209\132\208\190\208\189\208\189\209\139\208\181 \208\177\209\131\208\180\208\186\208\184"},{["text"]="\208\168\208\186\208\190\208\187\208\176 \209\130\208\176\208\189\209\134\208\181\208\178"},{["text"]="\208\161\208\191\208\190\209\128\209\130\208\183\208\176\208\187"},{["text"]="\208\156\208\176\208\179\208\176\208\183\208\184\208\189 \209\128\209\139\208\177\208\176\208\187\208\186\208\184"},{["text"]="\208\155\208\190\208\188\208\177\208\176\209\128\208\180"},{["text"]="\208\168\208\176\209\133\209\130\208\176"},{["text"]="\208\157\208\176\208\183\208\181\208\188\208\189\208\176\209\143 \208\189\208\181\209\132\209\130\208\181\208\178\209\139\209\136\208\186\208\176"},{["text"]="\208\146\208\190\208\180\208\189\208\176\209\143 \208\189\208\181\209\132\209\130\208\181\208\178\209\139\209\136\208\186\208\176"},{["text"]="\208\173\208\187\208\181\208\186\209\129\208\184\209\128 \208\156\208\176\209\129\209\130\208\181\209\128"},{["text"]="\208\161\208\181\208\186\208\190\208\189\208\180 \208\165\208\181\208\189\208\180"},{["text"]="\208\156\208\176\209\129\209\130\208\181\209\128\209\129\208\186\208\176\209\143 \208\190\208\180\208\181\208\182\208\180\209\139"},{["text"]="\208\156\208\176\208\179\208\176\208\183\208\184\208\189 \208\178\208\184\208\180\208\181\208\190\208\186\208\176\209\128\209\130"}}}
+SMI.command_json={
+"{\"folder\":4,\"UID\":71000001,\"id_element\":1,\"rank\":1,\"act\":[[\"SEND\",\"/newsredak\"]],\"desc\":\"\208\158\209\130\208\186\209\128\209\139\209\130\209\140 \209\129\208\191\208\184\209\129\208\190\208\186 \208\190\208\177\209\140\209\143\208\178\208\187\208\181\208\189\208\184\208\185\",\"send_end_mes\":true,\"delay\":2.0,\"arg\":[],\"cmd\":\"ads\",\"key\":[\"\",{}],\"var\":[{\"name\":\"smi_tag\",\"value\":\"\208\161\208\156\208\152 \208\155\208\161\"}]}",
+"{\"folder\":4,\"UID\":71000002,\"id_element\":2,\"rank\":1,\"act\":[[\"SEND\",\"\208\151\208\180\209\128\208\176\208\178\209\129\209\130\208\178\209\131\208\185\209\130\208\181, \209\143 {mynickrus} - {myrank} {smi_tag}\"],[\"SEND\",\"\208\167\208\181\208\188 \209\143 \208\188\208\190\208\179\209\131 \208\146\208\176\208\188 \208\191\208\190\208\188\208\190\209\135\209\140?\"]],\"desc\":\"\208\159\209\128\208\184\208\178\208\181\209\129\209\130\208\178\208\184\208\181 \208\184\208\179\209\128\208\190\208\186\208\176\",\"send_end_mes\":true,\"delay\":2.0,\"arg\":[],\"cmd\":\"zd\",\"key\":[\"\",{}],\"var\":[{\"name\":\"smi_tag\",\"value\":\"\208\161\208\156\208\152 \208\155\208\161\"}]}",
+"{\"folder\":4,\"UID\":71000003,\"id_element\":3,\"rank\":1,\"act\":[[\"SEND\",\"\208\165\208\190\209\128\208\190\209\136\208\190 {getplnick[{arg1}]}, \209\129\208\187\208\181\208\180\209\131\208\185\209\130\208\181 \208\183\208\176 \208\188\208\189\208\190\208\185.\"]],\"desc\":\"\208\159\208\190\208\183\208\178\208\176\209\130\209\140 \208\184\208\179\209\128\208\190\208\186\208\176 \208\183\208\176 \209\129\208\190\208\177\208\190\208\185\",\"send_end_mes\":true,\"delay\":2.0,\"arg\":[{\"desc\":\"id \208\184\208\179\209\128\208\190\208\186\208\176\",\"name\":\"arg1\",\"type\":2}],\"cmd\":\"go\",\"key\":[\"\",{}],\"var\":[{\"name\":\"smi_tag\",\"value\":\"\208\161\208\156\208\152 \208\155\208\161\"}]}",
+"{\"folder\":4,\"UID\":71000004,\"id_element\":4,\"rank\":1,\"act\":[[\"SEND\",\"\208\146\209\139 \208\177\208\190\208\187\209\140\209\136\208\181 \208\189\208\181 \208\188\208\190\208\182\208\181\209\130\208\181 \208\183\208\180\208\181\209\129\209\140 \208\189\208\176\209\133\208\190\208\180\208\184\209\130\209\129\209\143, \209\143 \208\178\209\139\208\179\208\190\208\189\209\143\209\142 \208\178\208\176\209\129 \208\184\208\183 \208\183\208\180\208\176\208\189\208\184\209\143!\"],[\"SEND\",\"/me \209\129\209\133\208\178\208\176\209\130\208\184\208\178 \209\135\208\181\208\187\208\190\208\178\208\181\208\186\208\176 \208\178\208\181\208\180\209\145\209\130 \208\186 \208\178\209\139\209\133\208\190\208\180\209\131 \208\184\208\183 \208\183\208\180\208\176\208\189\208\184\209\143 \208\184 \208\183\208\176\208\186\209\128\209\139\208\178\208\176\208\181\209\130 \208\183\208\176 \208\189\208\184\208\188 \208\180\208\178\208\181\209\128\209\140\"],[\"SEND\",\"/expel {arg1} \208\157.\208\159.\208\160.\"]],\"desc\":\"\208\146\209\139\208\179\208\189\208\176\209\130\209\140 \208\184\208\179\209\128\208\190\208\186\208\176 \208\184\208\183 \208\183\208\180\208\176\208\189\208\184\209\143\",\"send_end_mes\":true,\"delay\":2.0,\"arg\":[{\"desc\":\"id \208\184\208\179\209\128\208\190\208\186\208\176\",\"name\":\"arg1\",\"type\":2}],\"cmd\":\"expel\",\"key\":[\"\",{}],\"var\":[{\"name\":\"smi_tag\",\"value\":\"\208\161\208\156\208\152 \208\155\208\161\"}]}",
+"{\"folder\":4,\"UID\":71000005,\"id_element\":5,\"rank\":1,\"act\":[[\"SEND\",\"/me \208\189\208\176\208\182\208\184\208\188\208\176\208\181\209\130 \208\189\208\176 \208\189\208\181\208\190\208\177\209\133\208\190\208\180\208\184\208\188\209\139\208\181 \208\186\208\189\208\190\208\191\208\186\208\184 \208\178 \208\176\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\208\181, \209\130\208\181\208\188 \209\129\208\176\208\188\209\139\208\188 \208\178\208\186\208\187\209\142\209\135\208\176\208\181\209\130 \208\181\208\181\"],[\"SEND\",\"/do \208\144\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\208\176 \208\178\208\186\208\187\209\142\209\135\208\181\208\189\208\176 \208\184 \209\128\208\176\208\177\208\190\209\130\208\176\208\181\209\130 \208\184\209\129\208\191\209\128\208\176\208\178\208\189\208\190.\"],[\"SEND\",\"/me \208\191\209\128\208\190\208\178\208\181\209\128\209\143\208\181\209\130 \208\189\208\176 \208\184\209\129\208\191\209\128\208\176\208\178\208\189\208\190\209\129\209\130\209\140 \208\176\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\209\131 \208\184 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\"],[\"SEND\",\"/me \208\177\208\181\209\128\208\181\209\130 \208\189\208\176\209\131\209\136\208\189\208\184\208\186\208\184 \209\129\208\190 \209\129\209\130\208\190\208\187\208\184\208\186\208\176 \208\184 \208\189\208\176\208\180\208\181\208\178\208\176\208\181\209\130 \208\184\209\133 \208\189\208\176 \209\129\208\178\208\190\209\142 \208\179\208\190\208\187\208\190\208\178\209\131\"],[\"SEND\",\"/todo \208\160\208\176\208\183, \209\128\208\176\208\183, \209\128\208\176\208\183*\209\129\209\130\209\131\209\135\208\176 \208\191\208\190 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\209\131.\"],[\"SEND\",\"/do \208\156\208\184\208\186\209\128\208\190\209\132\208\190\208\189 \208\184\209\129\208\191\209\128\208\176\208\178\208\181\208\189 \208\184 \208\179\208\190\209\130\208\190\208\178 \208\186 \209\128\208\176\208\177\208\190\209\130\208\181.\"],[\"SEND\",\"/d [{smi_tag}] - [\208\161\208\156\208\152]: \208\151\208\176\208\189\208\184\208\188\208\176\209\142 \208\189\208\190\208\178\208\190\209\129\209\130\208\189\209\131\209\142 \208\178\208\190\208\187\208\189\209\131.\"],[\"SEND\",\"/news \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162 \208\156\209\131\208\183\209\139\208\186\208\176\208\187\209\140\208\189\208\176\209\143 \208\183\208\176\209\129\209\130\208\176\208\178\208\186\208\176 \209\128\208\176\208\180\208\184\208\190\209\129\209\130\208\176\208\189\209\134\208\184\208\184 {smi_tag} \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\"],[\"SEND\",\"/news [\208\161\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181]: \208\148\208\190\208\177\209\128\208\190\208\179\208\190 \208\178\209\128\208\181\208\188\208\181\208\189\208\184 \209\129\209\131\209\130\208\190\208\186, \209\131\208\178\208\176\208\182\208\176\208\181\208\188\209\139\208\181 \208\179\209\128\208\176\208\182\208\180\208\176\208\189\208\181 \208\168\209\130\208\176\209\130\208\176!\"],[\"SEND\",\"/news [\208\161\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181]: \208\161 \208\146\208\176\208\188\208\184 - \208\175, {myrank} - {mynickrus}.\"],[\"SEND\",\"/news [\208\161\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181]: \208\148\208\176\208\178\208\189\208\190 \208\188\208\181\209\135\209\130\208\176\208\187\208\184 \208\184\208\183\208\188\208\181\208\189\208\184\209\130\209\140 \209\129\208\178\208\190\209\142 \208\182\208\184\208\183\208\189\209\140 \208\178 \208\187\209\131\209\135\209\136\209\131\209\142 \209\129\209\130\208\190\209\128\208\190\208\189\209\131?\"],[\"SEND\",\"/news [\208\161\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181]: \208\159\208\190\209\129\209\130\208\176\208\178\208\184\209\130\209\140 \208\189\208\190\208\178\209\139\208\181 \208\184 \208\189\208\181 \208\183\208\176\208\191\208\187\208\176\208\189\208\184\209\128\208\190\208\178\208\176\208\189\208\189\209\139\208\181 \209\134\208\181\208\187\208\184?\"],[\"SEND\",\"/news [\208\161\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181]: \208\161\208\191\208\181\209\136\209\131 \208\146\208\176\209\129 \208\190\208\177\209\128\208\176\208\180\208\190\208\178\208\176\209\130\209\140! \208\146\208\181\208\180\209\140 \208\184\208\188\208\181\208\189\208\189\208\190 \209\129\208\181\208\185\209\135\208\176\209\129 ...\"],[\"SEND\",\"/news [\208\161\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181]: ... \208\191\209\128\208\190\209\133\208\190\208\180\208\184\209\130 \209\129\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181 \208\178 \208\160\208\176\208\180\208\184\208\190\209\134\208\181\208\189\209\130\209\128 {smi_tag}!\"],[\"SEND\",\"/news [\208\161\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181]: \208\167\209\130\208\190 \208\189\209\131\208\182\208\189\208\190 \208\184\208\188\208\181\209\130\209\140 \208\180\208\187\209\143 \208\191\209\128\208\190\209\133\208\190\208\182\208\180\208\181\208\189\208\184\209\143 \209\129\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\209\143?\"],[\"SEND\",\"/news [\208\161\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181]: \208\154\209\128\208\184\209\130\208\181\209\128\208\184\208\184 \208\190\209\135\208\181\208\189\209\140 \208\191\209\128\208\190\209\129\209\130\209\139, \208\191\209\128\208\184 \209\129\208\181\208\177\208\181 \208\189\208\181\208\190\208\177\209\133\208\190\208\180\208\184\208\188\208\190 \208\184\208\188\208\181\209\130\209\140: ...\"],[\"SEND\",\"/news [\208\161\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181]: ... \208\159\208\176\209\129\208\191\208\190\209\128\209\130, \208\188\208\181\208\180. \208\186\208\176\209\128\209\130\209\131 \209\129 \208\190\209\130\208\188\208\181\209\130\208\186\208\190\208\185 \208\159\208\190\208\187\208\189\208\190\209\129\209\130\209\140\209\142 \208\183\208\180\208\190\209\128\208\190\208\178\"],[\"SEND\",\"/news [\208\161\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181]: \208\146\208\181\208\180\209\140 \208\184\208\188\208\181\208\189\208\189\208\190 \209\131 \208\189\208\176\209\129: \208\148\208\190\208\177\209\128\208\190\208\181 \208\184 \208\190\209\130\208\183\209\139\208\178\209\135\208\184\208\178\208\190\208\181 \208\189\208\176\209\135\208\176\208\187\209\140\209\129\209\130\208\178\208\190 ...\"],[\"SEND\",\"/news [\208\161\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181]: ... \208\180\208\190\209\129\209\130\208\190\208\185\208\189\209\139\208\185 \208\186\208\176\209\128\209\140\208\181\209\128\208\189\209\139\208\185 \209\128\208\190\209\129\209\130 \208\184 \208\178\209\139\209\129\208\190\208\186\208\184\208\181 \208\183\208\176\209\128\208\191\208\187\208\176\209\130\209\139!\"],[\"SEND\",\"/news [\208\161\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181]: \208\151\208\176\208\184\208\189\209\130\208\181\209\128\208\181\209\129\208\190\208\178\208\176\208\178\209\136\208\184\209\133\209\129\209\143 \208\191\209\128\208\190\208\185\209\130\208\184 \209\129\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181 \208\190\208\182\208\184\208\180\208\176\208\181\208\188 \208\178 ...\"],[\"SEND\",\"/news [\208\161\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181]: ... \209\133\208\190\208\187\208\187\208\181 \208\179\208\187\208\176\208\178\208\189\208\190\208\179\208\190 \208\190\209\132\208\184\209\129\208\176 {smi_tag}.\"],[\"SEND\",\"/news [\208\161\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181]: \208\144 \208\189\208\176 \209\141\209\130\208\190\208\188 \208\189\208\176\209\136 \209\141\209\132\208\184\209\128 \208\191\208\190\208\180\209\133\208\190\208\180\208\184\209\130 \208\186 \208\186\208\190\208\189\209\134\209\131!\"],[\"SEND\",\"/news [\208\161\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181]: \208\161 \208\146\208\176\208\188\208\184 \208\177\209\139\208\187 - \208\175, {mynickrus}. \208\148\208\190 \209\129\208\186\208\190\209\128\209\139\209\133 \208\178\209\129\209\130\209\128\208\181\209\135!\"],[\"SEND\",\"/news \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162 \208\156\209\131\208\183\209\139\208\186\208\176\208\187\209\140\208\189\208\176\209\143 \208\183\208\176\209\129\209\130\208\176\208\178\208\186\208\176 \209\128\208\176\208\180\208\184\208\190\209\129\209\130\208\176\208\189\209\134\208\184\208\184 {smi_tag} \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\"],[\"SEND\",\"/d [{smi_tag}] - [\208\161\208\156\208\152]: \208\158\209\129\208\178\208\190\208\177\208\190\208\182\208\180\208\176\209\142 \208\189\208\190\208\178\208\190\209\129\209\130\208\189\209\131\209\142 \208\178\208\190\208\187\208\189\209\131!\"],[\"SEND\",\"/me \208\189\208\176\208\182\208\184\208\188\208\176\208\181\209\130 \208\189\208\176 \208\189\208\181\208\190\208\177\209\133\208\190\208\180\208\184\208\188\209\139\208\181 \208\186\208\187\208\176\208\178\208\184\209\136\208\184 \208\184 \208\178\209\139\209\133\208\190\208\180\208\184\209\130 \208\184\208\183 \209\141\209\132\208\184\209\128\208\176, \208\191\208\190\209\129\208\187\208\181 \209\135\208\181\208\179\208\190 \208\190\209\130\208\186\208\187\209\142\209\135\208\176\208\181\209\130 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\"],[\"SEND\",\"/do \208\173\209\132\208\184\209\128 \208\190\208\186\208\190\208\189\209\135\208\181\208\189 \208\184 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189 \208\190\209\130\208\186\208\187\209\142\209\135\208\181\208\189.\"],[\"SEND\",\"/me \209\129\208\189\208\184\208\188\208\176\208\181\209\130 \209\129 \208\179\208\190\208\187\208\190\208\178\209\139 \208\189\208\176\209\131\209\136\208\189\208\184\208\186\208\184 \208\184 \208\186\208\187\208\176\208\180\208\181\209\130 \208\184\209\133 \208\189\208\176 \208\188\208\181\209\129\209\130\208\190\"]],\"desc\":\"\208\161\208\190\208\177\208\181\209\129\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181\",\"send_end_mes\":true,\"delay\":6.0,\"arg\":[],\"cmd\":\"live_sobes\",\"key\":[\"\",{}],\"var\":[{\"name\":\"smi_tag\",\"value\":\"\208\161\208\156\208\152 \208\155\208\161\"}]}",
+"{\"folder\":4,\"UID\":71000006,\"id_element\":6,\"rank\":1,\"act\":[[\"SEND\",\"/me \208\189\208\176\208\182\208\184\208\188\208\176\208\181\209\130 \208\189\208\176 \208\189\208\181\208\190\208\177\209\133\208\190\208\180\208\184\208\188\209\139\208\181 \208\186\208\189\208\190\208\191\208\186\208\184 \208\178 \208\176\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\208\181, \209\130\208\181\208\188 \209\129\208\176\208\188\209\139\208\188 \208\178\208\186\208\187\209\142\209\135\208\176\208\181\209\130 \208\181\208\181\"],[\"SEND\",\"/do \208\144\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\208\176 \208\178\208\186\208\187\209\142\209\135\208\181\208\189\208\176 \208\184 \209\128\208\176\208\177\208\190\209\130\208\176\208\181\209\130 \208\184\209\129\208\191\209\128\208\176\208\178\208\189\208\190.\"],[\"SEND\",\"/me \208\191\209\128\208\190\208\178\208\181\209\128\209\143\208\181\209\130 \208\189\208\176 \208\184\209\129\208\191\209\128\208\176\208\178\208\189\208\190\209\129\209\130\209\140 \208\176\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\209\131 \208\184 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\"],[\"SEND\",\"/me \208\177\208\181\209\128\208\181\209\130 \208\189\208\176\209\131\209\136\208\189\208\184\208\186\208\184 \209\129\208\190 \209\129\209\130\208\190\208\187\208\184\208\186\208\176 \208\184 \208\189\208\176\208\180\208\181\208\178\208\176\208\181\209\130 \208\184\209\133 \208\189\208\176 \209\129\208\178\208\190\209\142 \208\179\208\190\208\187\208\190\208\178\209\131\"],[\"SEND\",\"/todo \208\160\208\176\208\183, \209\128\208\176\208\183, \209\128\208\176\208\183*\209\129\209\130\209\131\209\135\208\176 \208\191\208\190 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\209\131.\"],[\"SEND\",\"/do \208\156\208\184\208\186\209\128\208\190\209\132\208\190\208\189 \208\184\209\129\208\191\209\128\208\176\208\178\208\181\208\189 \208\184 \208\179\208\190\209\130\208\190\208\178 \208\186 \209\128\208\176\208\177\208\190\209\130\208\181.\"],[\"SEND\",\"/d [{smi_tag}] - [\208\161\208\156\208\152]: \208\151\208\176\208\189\208\184\208\188\208\176\209\142 \209\141\209\132\208\184\209\128\208\189\209\131\209\142 \208\178\208\190\208\187\208\189\209\131! \208\159\209\128\208\190\209\129\209\140\208\177\208\176 \208\189\208\181 \208\191\208\181\209\128\208\181\208\177\208\184\208\178\208\176\209\130\209\140.\"],[\"SEND\",\"/news \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176 \208\156\209\131\208\183\209\139\208\186\208\176\208\187\209\140\208\189\208\176\209\143 \208\183\208\176\209\129\209\130\208\176\208\178\208\186\208\176 \209\128\208\176\208\180\208\184\208\190\209\129\209\130\208\176\208\189\209\134\208\184\208\184 {smi_tag} \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\148\208\190\208\177\209\128\209\139\208\185 \208\180\208\181\208\189\209\140, \209\131\208\178\208\176\208\182\208\176\208\181\208\188\209\139\208\181 \209\128\208\176\208\180\208\184\208\190\209\129\208\187\209\131\209\136\208\176\209\130\208\181\208\187\208\184!\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\163 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\208\176 - {mynickrus}!\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\161\208\181\208\179\208\190\208\180\208\189\209\143 \208\188\209\139 \208\191\209\128\208\190\208\178\208\181\208\180\209\145\208\188 - \208\161\209\130\208\190\208\187\208\184\209\134\209\139.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\161\209\131\209\130\209\140 \208\178\208\184\208\186\209\130\208\190\209\128\208\184\208\189\209\139 \209\130\208\176\208\186\208\190\208\178\208\176: \208\175 \208\179\208\190\208\178\208\190\209\128\209\142 \208\178\208\176\208\188 \209\129\209\130\209\128\208\176\208\189\209\131, \208\144 \208\178\209\139 \208\188\208\189\208\181 \208\181\209\145 \209\129\209\130\208\190\208\187\208\184\209\134\209\131.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\158\209\130\208\178\208\181\209\130\209\139 \208\191\209\128\208\184\209\129\209\139\208\187\208\176\209\130\209\140 \208\189\208\176 \208\189\208\190\208\188\208\181\209\128 \209\129\209\130\209\131\208\180\208\184\208\184, \208\181\208\179\208\190 \208\178\209\139 \208\188\208\190\208\182\208\181\209\130\208\181 \208\189\208\176\208\185\209\130\208\184...\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: ...\208\178 \209\129\208\178\208\190\209\145\208\188 \209\130\208\181\208\187\208\181\209\132\208\190\208\189\208\181, \208\178 \209\128\208\176\208\183\208\180\208\181\208\187\208\181: \208\154\208\190\208\189\209\130\208\176\208\186\209\130\209\139.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\159\209\128\208\184\208\183\208\190\208\178\208\190\208\185 \208\164\208\190\208\189\208\180 \209\129\208\181\208\179\208\190\208\180\208\189\209\143 \209\129\208\190\209\129\209\130\208\176\208\178\208\187\209\143\208\181\209\130 \209\134\208\181\208\187\209\139\208\185 1 \208\188\208\184\208\187\208\184\208\190\208\189 \208\180\208\190\208\187\208\187\208\176\209\128\208\190\208\178!\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\157\209\131 \209\135\209\130\208\190 \208\182\208\181, \208\180\208\176\208\178\208\176\208\185\209\130\208\181 \208\189\208\176\209\135\208\184\208\189\208\176\209\130\209\140.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\158\209\130\208\186\209\128\209\139\208\178\208\176\208\181\209\130 \209\129\208\181\208\179\208\190\208\180\208\189\209\143\209\136\208\189\208\184\208\185 \208\188\208\176\209\128\208\176\209\132\208\190\208\189 \209\129\209\130\209\128\208\176\208\189 \208\191\208\190\208\184\209\129\209\130\208\184\208\189\208\181 \208\191\209\128\208\181\208\186\209\128\208\176\209\129\208\189\208\190\208\181 \208\179\208\190\209\129\209\131\208\180\208\176\209\128\209\129\209\130\208\178\208\190.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\161\209\130\209\128\208\176\208\189\208\176, \208\186\208\190\209\130\208\190\209\128\208\176\209\143 \208\191\208\190\208\180\208\176\209\128\208\184\208\187\208\176 \208\188\208\184\209\128\209\131 \208\189\208\181\208\190\208\177\209\139\209\135\208\189\209\131\209\142 \208\191\208\190\208\191 \208\186\209\131\208\187\209\140\209\130\209\131\209\128\209\131. \208\152 \209\141\209\130\208\190...\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: ...\208\160\208\181\209\129\208\191\209\131\208\177\208\187\208\184\208\186\208\176 \208\154\208\190\209\128\208\181\209\143. \208\152\208\187\208\184 \208\186\208\176\208\186 \208\181\209\145 \208\189\208\176\208\183\209\139\208\178\208\176\209\142\209\130 \208\181\209\137\208\181 - \208\174\208\182\208\189\208\176\209\143 \208\154\208\190\209\128\208\181\209\143.\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\161\209\130\208\190\208\191! \208\157\208\176\209\136\208\176 \209\129\209\130\209\131\208\180\208\184\209\143 \208\191\208\190\208\187\209\131\209\135\208\184\208\187\208\176 \208\191\209\128\208\176\208\178\208\184\208\187\209\140\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\159\209\128\208\176\208\178\208\184\208\187\209\140\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130 - \208\161\208\181\209\131\208\187...\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: ...\208\179\209\131\209\129\209\130\208\190 \208\189\208\176\209\129\208\181\208\187\209\145\208\189\208\189\209\139\208\185 \208\179\208\190\209\128\208\190\208\180 \209\129 \208\188\208\184\208\187\208\187\208\184\208\190\208\189\208\190\208\188 \209\128\208\176\208\183\208\178\208\187\208\181\209\135\208\181\208\189\208\184\208\185 \208\189\208\176 \208\187\209\142\208\177\208\190\208\185 \208\178\208\186\209\131\209\129.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\159\208\181\209\128\208\178\209\139\208\185 \208\191\209\128\208\176\208\178\208\184\208\187\209\140\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130 \208\188\209\139 \208\191\208\190\208\187\209\131\209\135\208\184\208\187\208\184 \208\190\209\130 \208\179\209\128\208\176\208\182\208\180\208\176\208\189\208\184\208\189\208\176...\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\159\209\128\208\190\208\180\208\190\208\187\208\182\208\176\208\181\208\188. \208\161\208\187\208\181\208\180\209\131\209\142\209\137\208\181\208\181 \208\147\208\190\209\129\209\131\208\180\208\176\209\128\209\129\209\130\208\178\208\190 \208\184\208\183\208\178\208\181\209\129\209\130\208\189\208\190 \208\178\208\190 \208\178\209\129\209\145\208\188 \208\188\208\184\209\128\208\181 \208\186\208\176\208\186 \209\129\209\130\209\128\208\176\208\189\208\176 \209\132\209\131\209\130\208\177\208\190\208\187\208\176...\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: ...\208\184 \209\129\208\176\208\188\208\177\209\139 - \208\145\209\128\208\176\208\183\208\184\208\187\208\184\209\143.\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\161\209\130\208\190\208\191!\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\154\208\176\208\186 \208\177\209\139 \208\176\208\177\209\129\209\131\209\128\208\180\208\189\208\190 \209\141\209\130\208\190 \208\189\208\181 \208\183\208\178\209\131\209\135\208\176\208\187\208\190, \209\129\209\130\208\190\208\187\208\184\209\134\208\176 \209\129\209\130\209\128\208\176\208\189\209\139 \208\145\209\128\208\176\208\183\208\184\208\187\208\184\209\143 - \208\145\209\128\208\176\208\183\208\184\208\187\208\184\208\176.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\158\209\130\208\178\208\181\209\130\208\190\208\178 \208\177\209\139\208\187\208\190 \208\188\208\189\208\190\208\179\208\190... \208\157\208\190 \209\129\208\176\208\188\209\139\208\188 \208\177\209\139\209\129\209\130\209\128\209\139\208\188 \208\190\208\186\208\176\208\183\208\176\208\187\209\129\209\143 \208\179\209\128\208\176\208\182\208\180\208\176\208\189\208\184\208\189...\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\145\208\190\208\187\209\140\209\136\209\131\209\142 \209\135\208\176\209\129\209\130\209\140 \209\129\208\187\208\181\208\180\209\131\209\142\209\137\208\181\208\179\208\190 \208\179\208\190\209\129\209\131\208\180\208\176\209\128\209\129\209\130\208\178\208\176 \208\183\208\176\208\189\208\184\208\188\208\176\209\142\209\130 \209\130\209\128\209\131\208\180\208\189\208\190 \208\191\209\128\208\190\209\133\208\190\208\180\208\184\208\188\209\139\208\181 \208\148\208\182\209\131\208\189\208\179\208\187\208\184...\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\175 \208\179\208\190\208\178\208\190\209\128\209\142 \208\190 \208\146\209\140\208\181\209\130\208\189\208\176\208\188\208\181.\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\157\208\176 \209\129\209\130\209\131\208\180\208\184\209\142 \208\191\208\190\209\129\209\130\209\131\208\191\208\184\208\187 \208\191\209\128\208\176\208\178\208\184\208\187\209\140\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130!\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\161\209\130\208\190\208\187\208\184\209\134\208\181\208\185 \208\146\209\140\208\181\209\130\208\189\208\176\208\188\208\176 \209\143\208\178\208\187\209\143\208\181\209\130\209\129\209\143 \208\179\208\190\209\128\208\190\208\180 \208\165\208\176\208\189\208\190\208\185.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\159\209\128\208\176\208\178\208\184\208\187\209\140\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130 \208\189\208\176\208\188 \208\180\208\176\208\187 \208\179\209\128\208\176\208\182\208\180\208\176\208\189\208\184\208\189...\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\146\209\139, \209\131\208\178\208\176\208\182\208\176\208\181\208\188\209\139\208\185 \209\128\208\176\208\180\208\184\208\190\209\129\208\187\209\131\209\136\208\176\209\130\208\181\208\187\209\140, \208\184 \208\191\209\128\208\176\208\178\208\180\208\176 \208\189\208\181 \208\191\209\128\208\190\208\179\209\131\208\187\208\184\208\178\208\176\208\187\208\184 \208\179\208\181\208\190\208\179\209\128\208\176\209\132\208\184\209\142 \208\178 \209\136\208\186\208\190\208\187\208\181.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\152\208\188\208\181\208\189\208\189\208\190 \208\178 \209\141\209\130\208\190\208\185 \209\129\209\130\209\128\208\176\208\189\208\181 \208\189\208\176\209\133\208\190\208\180\208\184\209\130\209\129\209\143 \208\180\208\181\208\185\209\129\209\130\208\178\209\131\209\142\209\137\208\184\208\185 \208\178\209\131\208\187\208\186\208\176\208\189 '\208\154\209\128\208\176\208\186\208\176\209\130\208\176\209\131'.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: ...\208\152\208\189\208\180\208\190\208\189\208\181\208\183\208\184\209\143.\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\161\209\130\208\190\208\191!\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\152... \208\159\209\128\208\176\208\178\208\184\208\187\209\140\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130... \208\148\208\182\208\176\208\186\208\176\209\128\209\130\208\176.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\147\208\190\209\128\208\190\208\180 \208\186\208\190\208\189\209\130\209\128\208\176\209\129\209\130\208\190\208\178, \208\178 \208\186\208\190\209\130\208\190\209\128\208\190\208\188 \208\191\208\181\209\128\208\181\208\191\208\187\208\181\208\187\208\184\209\129\209\140 \209\128\208\176\208\183\208\189\209\139\208\181 \209\143\208\183\209\139\208\186\208\184 \208\184 \208\186\209\131\208\187\209\140\209\130\209\131\209\128\209\139...\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: ...\208\177\208\190\208\179\208\176\209\130\209\129\209\130\208\178\208\190 \208\184 \208\177\208\181\208\180\208\189\208\190\209\129\209\130\209\140.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\163\208\178\208\181\209\128\208\181\208\189 \209\129 \209\141\209\130\208\184\208\188 \208\179\208\190\209\128\208\190\208\180\208\190\208\188 \208\183\208\189\208\176\208\186\208\190\208\188 \208\189\208\176\209\136 \209\129\208\187\209\131\209\136\208\176\209\130\208\181\208\187\209\140 \208\191\208\190\208\180 \208\184\208\188\208\181\208\189\208\181\208\188...\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\146\208\181\208\180\209\140 \208\184\208\188\208\181\208\189\208\189\208\190 \208\190\208\189 \208\184 \208\180\208\176\208\187 \208\191\209\128\208\176\208\178\208\184\208\187\209\140\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130!\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\147\209\131\209\129\209\130\209\139\208\181 \208\187\208\181\209\129\208\176, \209\129\208\186\208\176\208\187\208\184\209\129\209\130\209\139\208\181 \208\190\209\129\209\130\209\128\208\190\208\178\208\176, \208\179\208\190\209\128\208\189\208\190\208\187\209\139\208\182\208\189\209\139\208\181 \208\186\209\131\209\128\208\190\209\128\209\130\209\139. \208\173\209\130\208\190 \208\178\209\129\209\145 \208\191\209\128\208\190...\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: ...\209\129\209\130\209\128\208\176\208\189\209\131 - \208\164\208\184\208\189\208\187\209\143\208\189\208\180\208\184\209\143.\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\161\209\130\208\190\208\191! \208\157\208\176\209\136\208\176 \209\129\209\130\209\131\208\180\208\184\209\143 \208\191\208\190\208\187\209\131\209\135\208\184\208\187\208\176 \208\191\209\128\208\176\208\178\208\184\208\187\209\140\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\159\209\128\208\176\208\178\208\184\208\187\209\140\208\189\209\139\208\188 \208\190\209\130\208\178\208\181\209\130\208\190\208\188 \209\143\208\178\208\187\209\143\208\181\209\130\209\129\209\143 - \208\165\208\181\208\187\209\140\209\129\208\184\208\189\208\186\208\184! \208\152 \209\141\209\130\208\190\209\130 \208\190\209\130\208\178\208\181\209\130 \208\180\208\176\208\187 \209\136\209\130\208\176\209\130\208\176 \209\129 \208\184\208\188\208\181\208\189\208\181\208\188...\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\145\208\190\208\187\209\140\209\136\208\181 \208\178\209\129\208\181\208\179\208\190 \208\190\208\177 \209\141\209\130\208\190\208\185 \209\129\209\130\209\128\208\176\208\189\208\181 \208\183\208\189\208\176\209\142\209\130 \208\187\209\139\208\182\208\189\208\184\208\186\208\184 \208\184 \209\129\208\189\208\190\209\131\208\177\208\190\209\128\208\180\208\184\209\129\209\130\209\139...\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: ...\208\144\208\178\209\129\209\130\209\128\208\184\209\143.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\157\208\176 \209\129\209\130\209\131\208\180\208\184\209\142 \208\191\208\190\209\129\209\130\209\131\208\191\208\184\208\187 \208\191\209\128\208\176\208\178\208\184\208\187\209\140\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130!\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\155\209\142\208\177\208\190\208\185 \209\128\208\176\208\183\208\179\208\190\208\178\208\190\209\128 \208\190\208\177 \208\144\208\178\209\129\209\130\209\128\208\184\208\184 \208\178\209\129\208\181\208\179\208\180\208\176 \209\129\208\178\208\190\208\180\208\184\209\130\209\129\209\143 \208\186 \208\181\208\181 \209\129\209\130\208\190\208\187\208\184\209\134\208\181, \208\184 \208\189\208\181 \209\129\208\191\209\128\208\190\209\129\209\130\208\176.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\146\208\181\208\180\209\140 '\208\146\208\181\208\189\208\176' - \208\186\209\128\209\131\208\191\208\189\208\181\208\185\209\136\208\184\208\185 \208\186\209\131\208\187\209\140\209\130\209\131\209\128\208\189\208\190-\208\184\209\129\209\130\208\190\209\128\208\184\209\135\208\181\209\129\208\186\208\184\208\185 \209\134\208\181\208\189\209\130\209\128 \208\149\208\178\209\128\208\190\208\191\209\139.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\159\208\181\209\128\208\178\209\139\208\188 \208\191\209\128\208\176\208\178\208\184\208\187\209\140\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130 \208\178 \209\129\209\130\209\131\208\180\208\184\209\142 \208\191\209\128\208\184\209\129\208\187\208\176\208\187 \208\179\209\128\208\176\208\182\208\180\208\176\208\189\208\184\208\189 \209\129 \208\184\208\188\208\181\208\189\208\181\208\188...\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\152 \209\130\208\176\208\186, \209\129\208\181\208\185\209\135\208\176\209\129 \209\143 \208\190\208\183\208\178\209\131\209\135\209\131 \208\191\208\190\208\177\208\181\208\180\208\184\209\130\208\181\208\187\209\143 \208\189\208\176\209\136\208\181\208\185 \208\178\208\184\208\186\209\130\208\190\209\128\208\184\208\189\209\139, \208\178\209\139 \208\179\208\190\209\130\208\190\208\178\209\139?\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\159\209\128\208\190\209\129\208\184\208\188 \208\191\208\190\208\177\208\181\208\180\208\184\209\130\208\181\208\187\209\143 \208\191\209\128\208\184\208\181\209\133\208\176\209\130\209\140 \208\186 \208\189\208\176\208\188 \208\183\208\176 \208\189\208\176\208\179\209\128\208\176\208\180\208\190\208\185...\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\157\208\176 \209\141\209\130\208\190\208\188 \208\189\208\176\209\136\208\176 \208\178\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176 \208\190\208\186\208\190\208\189\209\135\208\181\208\189\208\176, \209\129\208\191\208\176\209\129\208\184\208\177\208\190 \208\178\209\129\208\181\208\188 \208\178\208\176\208\188 \208\183\208\176 \209\131\209\135\208\176\209\129\209\130\208\184\208\181!\"],[\"SEND\",\"/news \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162 \208\156\209\131\208\183\209\139\208\186\208\176\208\187\209\140\208\189\208\176\209\143 \208\183\208\176\209\129\209\130\208\176\208\178\208\186\208\176 \209\128\208\176\208\180\208\184\208\190\209\129\209\130\208\176\208\189\209\134\208\184\208\184 {smi_tag} \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\"],[\"SEND\",\"/d [{smi_tag}] - [\208\161\208\156\208\152]: \208\158\209\129\208\178\208\190\208\177\208\190\208\182\208\180\208\176\209\142 \209\141\209\132\208\184\209\128\208\189\209\131\209\142 \208\178\208\190\208\187\208\189\209\131!\"],[\"SEND\",\"/me \208\189\208\176\208\182\208\184\208\188\208\176\208\181\209\130 \208\189\208\176 \208\189\208\181\208\190\208\177\209\133\208\190\208\180\208\184\208\188\209\139\208\181 \208\186\208\187\208\176\208\178\208\184\209\136\208\184 \208\184 \208\178\209\139\209\133\208\190\208\180\208\184\209\130 \208\184\208\183 \209\141\209\132\208\184\209\128\208\176, \208\191\208\190\209\129\208\187\208\181 \209\135\208\181\208\179\208\190 \208\190\209\130\208\186\208\187\209\142\209\135\208\176\208\181\209\130 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\"],[\"SEND\",\"/do \208\173\209\132\208\184\209\128 \208\190\208\186\208\190\208\189\209\135\208\181\208\189 \208\184 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189 \208\190\209\130\208\186\208\187\209\142\209\135\208\181\208\189.\"],[\"SEND\",\"/me \209\129\208\189\208\184\208\188\208\176\208\181\209\130 \209\129 \208\179\208\190\208\187\208\190\208\178\209\139 \208\189\208\176\209\131\209\136\208\189\208\184\208\186\208\184 \208\184 \208\186\208\187\208\176\208\180\208\181\209\130 \208\184\209\133 \208\189\208\176 \208\188\208\181\209\129\209\130\208\190\"]],\"desc\":\"\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176 \\\"\208\161\209\130\208\190\208\187\208\184\209\134\209\139\\\"\",\"send_end_mes\":true,\"delay\":6.0,\"arg\":[],\"cmd\":\"live_mp1\",\"key\":[\"\",{}],\"var\":[{\"name\":\"smi_tag\",\"value\":\"\208\161\208\156\208\152 \208\155\208\161\"}]}",
+"{\"folder\":4,\"UID\":71000007,\"id_element\":7,\"rank\":1,\"act\":[[\"SEND\",\"/me \208\189\208\176\208\182\208\184\208\188\208\176\208\181\209\130 \208\189\208\176 \208\189\208\181\208\190\208\177\209\133\208\190\208\180\208\184\208\188\209\139\208\181 \208\186\208\189\208\190\208\191\208\186\208\184 \208\178 \208\176\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\208\181, \209\130\208\181\208\188 \209\129\208\176\208\188\209\139\208\188 \208\178\208\186\208\187\209\142\209\135\208\176\208\181\209\130 \208\181\208\181\"],[\"SEND\",\"/do \208\144\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\208\176 \208\178\208\186\208\187\209\142\209\135\208\181\208\189\208\176 \208\184 \209\128\208\176\208\177\208\190\209\130\208\176\208\181\209\130 \208\184\209\129\208\191\209\128\208\176\208\178\208\189\208\190.\"],[\"SEND\",\"/me \208\191\209\128\208\190\208\178\208\181\209\128\209\143\208\181\209\130 \208\189\208\176 \208\184\209\129\208\191\209\128\208\176\208\178\208\189\208\190\209\129\209\130\209\140 \208\176\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\209\131 \208\184 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\"],[\"SEND\",\"/me \208\177\208\181\209\128\208\181\209\130 \208\189\208\176\209\131\209\136\208\189\208\184\208\186\208\184 \209\129\208\190 \209\129\209\130\208\190\208\187\208\184\208\186\208\176 \208\184 \208\189\208\176\208\180\208\181\208\178\208\176\208\181\209\130 \208\184\209\133 \208\189\208\176 \209\129\208\178\208\190\209\142 \208\179\208\190\208\187\208\190\208\178\209\131\"],[\"SEND\",\"/todo \208\160\208\176\208\183, \209\128\208\176\208\183, \209\128\208\176\208\183*\209\129\209\130\209\131\209\135\208\176 \208\191\208\190 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\209\131.\"],[\"SEND\",\"/do \208\156\208\184\208\186\209\128\208\190\209\132\208\190\208\189 \208\184\209\129\208\191\209\128\208\176\208\178\208\181\208\189 \208\184 \208\179\208\190\209\130\208\190\208\178 \208\186 \209\128\208\176\208\177\208\190\209\130\208\181.\"],[\"SEND\",\"/d [{smi_tag}] - [\208\161\208\156\208\152]: \208\151\208\176\208\189\208\184\208\188\208\176\209\142 \209\141\209\132\208\184\209\128\208\189\209\131\209\142 \208\178\208\190\208\187\208\189\209\131.\"],[\"SEND\",\"/news \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162 \208\156\209\131\208\183\209\139\208\186\208\176\208\187\209\140\208\189\208\176\209\143 \208\183\208\176\209\129\209\130\208\176\208\178\208\186\208\176 \209\128\208\176\208\180\208\184\208\190\209\129\209\130\208\176\208\189\209\134\208\184\208\184 {smi_tag} \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\148\208\190\208\177\209\128\209\139\208\185 \208\180\208\181\208\189\209\140, \209\131\208\178\208\176\208\182\208\176\208\181\208\188\209\139\208\181 \209\128\208\176\208\180\208\184\208\190\209\129\208\187\209\131\209\136\208\176\209\130\208\181\208\187\208\184!\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\163 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\208\176 - {mynickrus}!\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\161\208\181\208\179\208\190\208\180\208\189\209\143 \208\188\209\139 \208\191\209\128\208\190\208\178\208\181\208\180\209\145\208\188 \208\178\208\184\208\186\209\130\208\190\209\128\208\184\208\189\209\131 - \208\156\208\176\209\130\208\181\208\188\208\176\209\130\208\184\208\186\208\176.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\161\209\131\209\130\209\140 \208\178\208\184\208\186\209\130\208\190\209\128\208\184\208\189\209\139: \208\175 \208\179\208\190\208\178\208\190\209\128\209\142 \208\178\208\176\208\188 \208\191\209\128\208\184\208\188\208\181\209\128\209\139, \208\176 \208\178\209\139 \208\188\208\189\208\181 \208\190\209\130\208\178\208\181\209\130\209\139 \208\189\208\176 \208\189\208\184\209\133.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\146 \208\191\209\128\208\184\208\188\208\181\209\128\208\176\209\133 \208\188\208\190\208\179\209\131\209\130 \208\184\209\129\208\191\208\190\208\187\209\140\208\183\208\190\208\178\208\176\209\130\209\140\209\129\209\143 \209\130\208\176\208\186\208\184\208\181 \208\190\208\191\208\181\209\128\208\176\209\130\208\190\209\128\209\139, \208\186\208\176\208\186...\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: ...\209\129\208\187\208\190\208\182\208\181\208\189\208\184\208\181 +, \209\131\208\188\208\189\208\190\208\182\208\181\208\189\208\184\208\181 *, \208\178\209\139\209\135\208\184\209\130\208\176\208\189\208\184\208\181 -, \208\180\208\181\208\187\208\181\208\189\208\184\208\181 /.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\158\209\130\208\178\208\181\209\130\209\139 \208\191\209\128\208\184\209\129\209\139\208\187\208\176\209\130\209\140 \208\189\208\176 \208\189\208\190\208\188\208\181\209\128 \209\129\209\130\209\131\208\180\208\184\208\184, \208\181\208\179\208\190 \208\178\209\139 \208\188\208\190\208\182\208\181\209\130\208\181 \208\189\208\176\208\185\209\130\208\184...\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: ...\208\178 \209\129\208\178\208\190\209\145\208\188 \209\130\208\181\208\187\208\181\209\132\208\190\208\189\208\181, \208\178 \209\128\208\176\208\183\208\180\208\181\208\187\208\181: \208\154\208\190\208\189\209\130\208\176\208\186\209\130\209\139.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\159\209\128\208\184\208\183\208\190\208\178\208\190\208\185 \208\164\208\190\208\189\208\180 \209\129\208\181\208\179\208\190\208\180\208\189\209\143 \209\129\208\190\209\129\209\130\208\176\208\178\208\187\209\143\208\181\209\130 \208\176\208\182 \209\134\208\181\208\187\209\139\209\133 500.000$!\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\157\209\131 \209\135\209\130\208\190 \208\182\208\181, \208\180\208\176\208\178\208\176\208\185\209\130\208\181 \208\189\208\176\209\135\208\184\208\189\208\176\209\130\209\140.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\159\208\181\209\128\208\178\209\139\208\185 \208\191\209\128\208\184\208\188\208\181\209\128...\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: ... '3 + 3 * 3'.\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\161\209\130\208\190\208\191! \208\157\208\176 \209\129\209\130\209\131\208\180\208\184\209\142 \208\191\208\190\209\129\209\130\209\131\208\191\208\184\208\187 \208\178\208\181\209\128\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\159\209\128\208\176\208\178\208\184\208\187\209\140\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130 - '12'.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\146\208\181\209\128\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130 \208\189\208\176\208\188 \208\180\208\176\208\187 \208\179\209\128\208\176\208\182\208\180\208\176\208\189\208\184\208\189 \209\129 \208\184\208\188\208\181\208\189\208\181\208\188 ...\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\156\209\139 \209\130\208\190\208\187\209\140\208\186\208\190 \208\189\208\176\209\135\208\184\208\189\208\176\208\181\208\188 \209\128\208\176\208\183\208\179\208\190\208\189\209\143\209\130\209\140\209\129\209\143...\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: ... '66 - 44 + 1'.\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\161\209\130\208\190\208\191!\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\154\208\190\209\128\209\128\208\181\208\186\209\130\208\189\209\139\208\188 \208\190\209\130\208\178\208\181\209\130\208\190\208\188 \209\143\208\178\208\187\209\143\208\181\209\130\209\129\209\143 - '23'.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\159\208\181\209\128\208\178\209\139\208\185 \208\191\209\128\208\176\208\178\208\184\208\187\209\140\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130 \208\188\209\139 \208\191\208\190\208\187\209\131\209\135\208\184\208\187\208\184 \208\190\209\130 \208\179\209\128\208\176\208\182\208\180\208\176\208\189\208\176 ...\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\161\208\187\208\181\208\180\209\131\209\142\209\137\208\184\208\185 \208\191\209\128\208\184\208\188\208\181\209\128...\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: ... '35 + 75'.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\152... \208\163 \208\189\208\176\209\129 \208\181\209\129\209\130\209\140 \208\186\208\190\209\128\209\128\208\181\208\186\209\130\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130!\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\152 \209\130\208\176\208\186, \208\191\209\128\208\176\208\178\208\184\208\187\209\140\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130 '110', \208\184 \208\188\209\139 \208\191\208\190\208\187\209\131\209\135\208\184\208\187\208\184 \209\141\209\130\208\190\209\130 \208\190\209\130\208\178\208\181\209\130 \208\190\209\130 \208\179\209\128\208\176\208\182\208\180\208\176\208\189\208\184\208\189\208\176 ...\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\145\208\181\208\183 \208\187\208\184\209\136\208\189\208\184\209\133 \209\129\208\187\208\190\208\178, \209\129\208\187\208\181\208\180\209\131\209\142\209\137\208\184\208\185 \208\191\209\128\208\184\208\188\208\181\209\128...\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: ... '25 - 28 + 1'.\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\161\209\130\208\190\208\191!\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\157\208\181 \208\190\208\182\208\184\208\180\208\176\208\187\208\184 \208\190\209\130\209\128\208\184\209\134\208\176\209\130\208\181\208\187\209\140\208\189\209\139\209\133 \209\135\208\184\209\129\208\181\208\187 \208\178 \208\190\209\130\208\178\208\181\209\130\208\181? \208\159\209\128\208\176\208\178\208\184\208\187\209\140\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130 - '-2'.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\173\209\130\208\190\209\130 \208\190\209\130\208\178\208\181\209\130 \208\189\208\176\208\188 \208\191\208\190\208\180\208\176\209\128\208\184\208\187 \208\179\209\128\208\176\208\182\208\180\208\184\208\189\208\184\208\189 \209\129 \208\184\208\188\208\181\208\189\208\181\208\188 ...\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\148\208\176\208\178\208\176\208\185\209\130\208\181 \208\180\208\190\208\177\208\176\208\178\208\184\208\188 \209\128\208\176\208\183\208\189\208\190\208\190\208\177\209\128\208\176\208\183\208\184\209\143. \208\175 \208\183\208\176\208\179\208\176\208\180\208\176\209\142 \208\191\209\128\208\184\208\188\208\181\209\128 \208\191\209\128\208\184 \208\191\208\190\208\188\208\190\209\137\208\184...\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: ...\209\128\208\184\208\188\209\129\208\186\208\184\209\133 \209\135\208\184\209\129\208\181\208\187. \208\158\209\130\208\178\208\181\209\130 \208\180\208\190\208\187\208\182\208\181\208\189 \208\177\209\139\209\130\209\140 \208\178 \208\178\208\184\208\180\208\181 \209\128\208\184\208\188\209\129\208\186\208\190\208\179\208\190 \209\135\208\184\209\129\208\187\208\176!\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: ... 'X - IV'.\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\161\209\130\208\190\208\191! \208\157\208\176 \209\129\209\130\209\131\208\180\208\184\209\142 \208\191\208\190\209\129\209\130\209\131\208\191\208\184\208\187 \208\191\209\128\208\176\208\178\208\184\208\187\209\140\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130!\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\154\208\190\209\128\209\128\208\181\208\186\209\130\208\189\209\139\208\188 \208\190\209\130\208\178\208\181\209\130\208\190\208\188 \209\143\208\178\208\187\209\143\208\181\209\130\209\129\209\143 - 'VI'.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\161\208\176\208\188\209\139\208\188 \208\177\209\139\209\129\209\130\209\128\209\139\208\188 \208\177\209\139\208\187 \208\179\209\128\208\176\208\182\208\180\208\184\208\189\208\184\208\189 ...\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\158\208\191\209\143\209\130\209\140 \209\128\208\184\208\188\209\129\208\186\208\184\208\181 \209\135\208\184\209\129\208\187\208\176.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: ... 'XV - VIII'.\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\161\209\130\208\190\208\191!\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: 'VII' - \208\178\208\181\209\128\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\173\209\130\208\190\209\130 \208\190\209\130\208\178\208\181\209\130 \208\189\208\176\208\188 \208\191\208\190\208\180\208\176\209\128\208\184\208\187 \208\179\209\128\208\176\208\182\208\180\208\176\208\189\208\184\208\189 \209\136\209\130\208\176\209\130\208\176 -\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\152... \208\159\208\190\209\129\208\187\208\181\208\180\208\189\208\184\208\185 \208\191\209\128\208\184\208\188\208\181\209\128 \209\129 \209\128\208\184\208\188\209\129\208\186\208\184\208\188\208\184 \209\135\208\184\209\129\208\187\208\176\208\188\208\184 \208\189\208\176 \209\129\208\181\208\179\208\190\208\180\208\189\209\143.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: ... 'XII - III'.\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\161\209\130\208\190\208\191! \208\157\208\176\209\136\208\176 \209\129\209\130\209\131\208\180\208\184\209\143 \208\191\208\190\208\187\209\131\209\135\208\184\208\187\208\176 \208\191\209\128\208\176\208\178\208\184\208\187\209\140\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130.\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\146\208\181\209\128\208\189\209\139\208\185 \208\190\209\130\208\178\208\181\209\130 - 'IX'. \208\144 \208\191\208\181\209\128\208\178\209\139\208\185 \208\190\209\130\208\178\208\181\209\130\209\135\208\184\208\186 - \208\179\209\128\208\176\208\182\208\180\208\176\208\189\208\184\208\189 ...\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\152 \209\130\208\176\208\186, \209\129\208\181\208\185\209\135\208\176\209\129 \209\143 \208\190\208\183\208\178\209\131\209\135\209\131 \208\191\208\190\208\177\208\181\208\180\208\184\209\130\208\181\208\187\209\143 \208\189\208\176\209\136\208\181\208\185 \208\178\208\184\208\186\209\130\208\190\209\128\208\184\208\189\209\139, \208\178\209\139 \208\179\208\190\209\130\208\190\208\178\209\139?\"],[\"WAIT_ENTER\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\159\209\128\208\190\209\129\208\184\208\188 \208\191\208\190\208\177\208\181\208\180\208\184\209\130\208\181\208\187\209\143 \208\191\209\128\208\184\208\181\209\133\208\176\209\130\209\140 \208\186 \208\189\208\176\208\188 \208\183\208\176 \208\189\208\176\208\179\209\128\208\176\208\180\208\190\208\185...\"],[\"SEND\",\"/news [\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176]: \208\157\208\176 \209\141\209\130\208\190\208\188 \208\189\208\176\209\136\208\176 \208\178\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176 \208\190\208\186\208\190\208\189\209\135\208\181\208\189\208\176, \209\129\208\191\208\176\209\129\208\184\208\177\208\190 \208\178\209\129\208\181\208\188 \208\178\208\176\208\188 \208\183\208\176 \209\131\209\135\208\176\209\129\209\130\208\184\208\181!/news \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162 \208\156\209\131\208\183\209\139\208\186\208\176\208\187\209\140\208\189\208\176\209\143\"],[\"SEND\",\"/news \208\183\208\176\209\129\209\130\208\176\208\178\208\186\208\176 \209\128\208\176\208\180\208\184\208\190\209\129\209\130\208\176\208\189\209\134\208\184\208\184 {smi_tag} \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\"],[\"SEND\",\"/d [{smi_tag}] - [\208\161\208\156\208\152]: \208\158\209\129\208\178\208\190\208\177\208\190\208\182\208\180\208\176\209\142 \209\141\209\132\208\184\209\128\208\189\209\131\209\142 \208\178\208\190\208\187\208\189\209\131!\"],[\"SEND\",\"/me \208\189\208\176\208\182\208\184\208\188\208\176\208\181\209\130 \208\189\208\176 \208\189\208\181\208\190\208\177\209\133\208\190\208\180\208\184\208\188\209\139\208\181 \208\186\208\187\208\176\208\178\208\184\209\136\208\184 \208\184 \208\178\209\139\209\133\208\190\208\180\208\184\209\130 \208\184\208\183 \209\141\209\132\208\184\209\128\208\176, \208\191\208\190\209\129\208\187\208\181 \209\135\208\181\208\179\208\190 \208\190\209\130\208\186\208\187\209\142\209\135\208\176\208\181\209\130 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\"],[\"SEND\",\"/do \208\173\209\132\208\184\209\128 \208\190\208\186\208\190\208\189\209\135\208\181\208\189 \208\184 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189 \208\190\209\130\208\186\208\187\209\142\209\135\208\181\208\189.\"],[\"SEND\",\"/me \209\129\208\189\208\184\208\188\208\176\208\181\209\130 \209\129 \208\179\208\190\208\187\208\190\208\178\209\139 \208\189\208\176\209\131\209\136\208\189\208\184\208\186\208\184 \208\184 \208\186\208\187\208\176\208\180\208\181\209\130 \208\184\209\133 \208\189\208\176 \208\188\208\181\209\129\209\130\208\190\"]],\"desc\":\"\208\146\208\184\208\186\209\130\208\190\209\128\208\184\208\189\208\176 \\\"\208\156\208\176\209\130\208\181\208\188\208\176\209\130\208\184\208\186\208\176\\\"\",\"send_end_mes\":true,\"delay\":6.0,\"arg\":[],\"cmd\":\"live_mp2\",\"key\":[\"\",{}],\"var\":[{\"name\":\"smi_tag\",\"value\":\"\208\161\208\156\208\152 \208\155\208\161\"}]}",
+"{\"folder\":4,\"UID\":71000008,\"id_element\":8,\"rank\":1,\"act\":[[\"SEND\",\"/me \208\189\208\176\208\182\208\184\208\188\208\176\208\181\209\130 \208\189\208\176 \208\189\208\181\208\190\208\177\209\133\208\190\208\180\208\184\208\188\209\139\208\181 \208\186\208\189\208\190\208\191\208\186\208\184 \208\178 \208\176\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\208\181, \209\130\208\181\208\188 \209\129\208\176\208\188\209\139\208\188 \208\178\208\186\208\187\209\142\209\135\208\176\208\181\209\130 \208\181\208\181\"],[\"SEND\",\"/do \208\144\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\208\176 \208\178\208\186\208\187\209\142\209\135\208\181\208\189\208\176 \208\184 \209\128\208\176\208\177\208\190\209\130\208\176\208\181\209\130 \208\184\209\129\208\191\209\128\208\176\208\178\208\189\208\190.\"],[\"SEND\",\"/me \208\191\209\128\208\190\208\178\208\181\209\128\209\143\208\181\209\130 \208\189\208\176 \208\184\209\129\208\191\209\128\208\176\208\178\208\189\208\190\209\129\209\130\209\140 \208\176\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\209\131 \208\184 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\"],[\"SEND\",\"/me \208\177\208\181\209\128\208\181\209\130 \208\189\208\176\209\131\209\136\208\189\208\184\208\186\208\184 \209\129\208\190 \209\129\209\130\208\190\208\187\208\184\208\186\208\176 \208\184 \208\189\208\176\208\180\208\181\208\178\208\176\208\181\209\130 \208\184\209\133 \208\189\208\176 \209\129\208\178\208\190\209\142 \208\179\208\190\208\187\208\190\208\178\209\131\"],[\"SEND\",\"/todo \208\160\208\176\208\183, \209\128\208\176\208\183, \209\128\208\176\208\183*\209\129\209\130\209\131\209\135\208\176 \208\191\208\190 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\209\131.\"],[\"SEND\",\"/do \208\156\208\184\208\186\209\128\208\190\209\132\208\190\208\189 \208\184\209\129\208\191\209\128\208\176\208\178\208\181\208\189 \208\184 \208\179\208\190\209\130\208\190\208\178 \208\186 \209\128\208\176\208\177\208\190\209\130\208\181.\"],[\"SEND\",\"/d [{smi_tag}] - [\208\161\208\156\208\152]: \208\151\208\176\208\189\208\184\208\188\208\176\209\142 \208\189\208\190\208\178\208\190\209\129\209\130\208\189\209\131\209\142 \208\178\208\190\208\187\208\189\209\131.\"],[\"SEND\",\"/news \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162 \208\156\209\131\208\183\209\139\208\186\208\176\208\187\209\140\208\189\208\176\209\143 \208\183\208\176\209\129\209\130\208\176\208\178\208\186\208\176 \209\128\208\176\208\180\208\184\208\190\209\129\209\130\208\176\208\189\209\134\208\184\208\184 {smi_tag} \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\"],[\"SEND\",\"/news \208\148\208\190\208\177\209\128\208\190\208\181 \209\131\209\130\209\128\208\190, \209\131\208\178\208\176\208\182\208\176\208\181\208\188\209\139\208\181 \209\128\208\176\208\180\208\184\208\190\209\129\208\187\209\131\209\136\208\176\209\130\208\181\208\187\208\184!\"],[\"SEND\",\"/news \208\163 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\208\176 {myrank} - {mynickrus}.\"],[\"SEND\",\"/news \208\161\208\181\208\179\208\190\208\180\208\189\209\143\209\136\208\189\208\184\208\185 \208\180\208\181\208\189\209\140 \208\189\208\176\209\135\208\176\208\187\209\129\209\143 \209\129 \208\191\208\176\209\129\208\188\209\131\209\128\208\189\208\190\208\185 \208\191\208\190\208\179\208\190\208\180\209\139 \208\184 \208\180\208\190\208\182\208\180\209\143.\"],[\"SEND\",\"/news \208\161\208\184\208\189\208\190\208\191\209\130\208\184\208\186\208\184 \209\129\208\190\208\190\208\177\209\137\208\176\209\142\209\130, \209\135\209\130\208\190 \208\190\209\129\208\176\208\180\208\186\208\184 \208\191\209\128\208\190\208\180\208\187\209\143\209\130\209\129\209\143 \208\180\208\190 \208\191\208\190\208\187\209\131\208\180\208\189\209\143, \209\130\208\176\208\186 \209\135\209\130\208\190 \208\189\208\181 \208\183\208\176\208\177\209\131\208\180\209\140\209\130\208\181 \208\178\208\183\209\143\209\130\209\140 \208\183\208\190\208\189\209\130!\"],[\"SEND\",\"/news \208\146\208\181\209\130\208\181\209\128 \209\129\208\181\208\178\208\181\209\128\208\190-\208\183\208\176\208\191\208\176\208\180\208\189\209\139\208\185, \209\131\208\188\208\181\209\128\208\181\208\189\208\189\209\139\208\185, \208\189\208\190 \208\188\208\190\208\182\208\181\209\130 \209\131\209\129\208\184\208\187\208\184\208\178\208\176\209\130\209\140\209\129\209\143 \208\191\208\190\209\128\209\139\208\178\208\176\208\188\208\184 \208\180\208\190 15 \208\188/c.\"],[\"SEND\",\"/news \208\162\208\181\208\188\208\191\208\181\209\128\208\176\209\130\209\131\209\128\208\176 \208\178\208\190\208\183\208\180\209\131\209\133\208\176 +16\194\176C, \208\190\208\180\208\189\208\176\208\186\208\190 \208\190\209\137\209\131\209\137\208\176\208\181\209\130\209\129\209\143 \208\186\208\176\208\186 +13\194\176C.\"],[\"SEND\",\"/news \208\146\208\189\208\184\208\188\208\176\208\189\208\184\208\181 \208\178\208\190\208\180\208\184\209\130\208\181\208\187\209\143\208\188: \208\180\208\190\209\128\208\190\208\179\208\184 \208\188\208\190\208\179\209\131\209\130 \208\177\209\139\209\130\209\140 \209\129\208\186\208\190\208\187\209\140\208\183\208\186\208\184\208\188\208\184, \209\129\208\190\208\177\208\187\209\142\208\180\208\176\208\185\209\130\208\181 \208\180\208\184\209\129\209\130\208\176\208\189\209\134\208\184\209\142!\"],[\"SEND\",\"/news \208\145\208\187\208\184\208\182\208\181 \208\186 \208\190\208\177\208\181\208\180\209\131 \209\130\209\131\209\135\208\184 \208\189\208\176\209\135\208\189\209\131\209\130 \209\128\208\176\209\129\209\129\208\181\208\184\208\178\208\176\209\130\209\140\209\129\209\143, \208\176 \208\180\208\190\208\182\208\180\209\140 \208\191\209\128\208\181\208\186\209\128\208\176\209\130\208\184\209\130\209\129\209\143.\"],[\"SEND\",\"/news \208\144 \208\191\208\190\208\186\208\176 \208\180\208\181\209\128\208\182\208\184\209\130\208\181\209\129\209\140 \209\130\208\181\208\191\208\187\208\181\208\181 \208\184 \208\189\208\181 \208\183\208\176\208\177\209\139\208\178\208\176\208\185\209\130\208\181 \208\189\208\176\209\129\208\187\208\176\208\182\208\180\208\176\209\130\209\140\209\129\209\143 \209\129\208\178\208\181\208\182\208\181\209\129\209\130\209\140\209\142 \208\191\208\190\209\129\208\187\208\181 \208\180\208\190\208\182\208\180\209\143!\"],[\"SEND\",\"/news \208\157\208\176 \209\141\209\130\208\190\208\188 \208\189\208\176\209\136 \209\131\209\130\209\128\208\181\208\189\208\189\208\184\208\185 \208\191\209\128\208\190\208\179\208\189\208\190\208\183 \208\191\208\190\208\179\208\190\208\180\209\139 \208\183\208\176\208\178\208\181\209\128\209\136\208\176\208\181\209\130\209\129\209\143.\"],[\"SEND\",\"/news \208\161 \208\178\208\176\208\188\208\184 \208\177\209\139\208\187 {myrank} - {mynickrus}.\"],[\"SEND\",\"/news \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162 \208\156\209\131\208\183\209\139\208\186\208\176\208\187\209\140\208\189\208\176\209\143 \208\183\208\176\209\129\209\130\208\176\208\178\208\186\208\176 \209\128\208\176\208\180\208\184\208\190\209\129\209\130\208\176\208\189\209\134\208\184\208\184 {smi_tag} \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\"],[\"SEND\",\"/d [{smi_tag}] - [\208\161\208\156\208\152]: \208\158\209\129\208\178\208\190\208\177\208\190\208\182\208\180\208\176\209\142 \208\189\208\190\208\178\208\190\209\129\209\130\208\189\209\131\209\142 \208\178\208\190\208\187\208\189\209\131!\"],[\"SEND\",\"/me \208\189\208\176\208\182\208\184\208\188\208\176\208\181\209\130 \208\189\208\176 \208\189\208\181\208\190\208\177\209\133\208\190\208\180\208\184\208\188\209\139\208\181 \208\186\208\187\208\176\208\178\208\184\209\136\208\184 \208\184 \208\178\209\139\209\133\208\190\208\180\208\184\209\130 \208\184\208\183 \209\141\209\132\208\184\209\128\208\176, \208\191\208\190\209\129\208\187\208\181 \209\135\208\181\208\179\208\190 \208\190\209\130\208\186\208\187\209\142\209\135\208\176\208\181\209\130 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\"],[\"SEND\",\"/do \208\173\209\132\208\184\209\128 \208\190\208\186\208\190\208\189\209\135\208\181\208\189 \208\184 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189 \208\190\209\130\208\186\208\187\209\142\209\135\208\181\208\189.\"],[\"SEND\",\"/me \209\129\208\189\208\184\208\188\208\176\208\181\209\130 \209\129 \208\179\208\190\208\187\208\190\208\178\209\139 \208\189\208\176\209\131\209\136\208\189\208\184\208\186\208\184 \208\184 \208\186\208\187\208\176\208\180\208\181\209\130 \208\184\209\133 \208\189\208\176 \208\188\208\181\209\129\209\130\208\190\"]],\"desc\":\"\208\159\209\128\208\190\208\179\208\189\208\190\208\183 \208\191\208\190\208\179\208\190\208\180\209\139 (\209\131\209\130\209\128\208\181\208\189\208\189\208\184\208\185 \208\180\208\190\208\182\208\180\209\140)\",\"send_end_mes\":true,\"delay\":2.0,\"arg\":[],\"cmd\":\"live_weather1\",\"key\":[\"\",{}],\"var\":[{\"name\":\"smi_tag\",\"value\":\"\208\161\208\156\208\152 \208\155\208\161\"}]}",
+"{\"folder\":4,\"UID\":71000009,\"id_element\":9,\"rank\":1,\"act\":[[\"SEND\",\"/me \208\189\208\176\208\182\208\184\208\188\208\176\208\181\209\130 \208\189\208\176 \208\189\208\181\208\190\208\177\209\133\208\190\208\180\208\184\208\188\209\139\208\181 \208\186\208\189\208\190\208\191\208\186\208\184 \208\178 \208\176\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\208\181, \209\130\208\181\208\188 \209\129\208\176\208\188\209\139\208\188 \208\178\208\186\208\187\209\142\209\135\208\176\208\181\209\130 \208\181\208\181\"],[\"SEND\",\"/do \208\144\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\208\176 \208\178\208\186\208\187\209\142\209\135\208\181\208\189\208\176 \208\184 \209\128\208\176\208\177\208\190\209\130\208\176\208\181\209\130 \208\184\209\129\208\191\209\128\208\176\208\178\208\189\208\190.\"],[\"SEND\",\"/me \208\191\209\128\208\190\208\178\208\181\209\128\209\143\208\181\209\130 \208\189\208\176 \208\184\209\129\208\191\209\128\208\176\208\178\208\189\208\190\209\129\209\130\209\140 \208\176\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\209\131 \208\184 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\"],[\"SEND\",\"/me \208\177\208\181\209\128\208\181\209\130 \208\189\208\176\209\131\209\136\208\189\208\184\208\186\208\184 \209\129\208\190 \209\129\209\130\208\190\208\187\208\184\208\186\208\176 \208\184 \208\189\208\176\208\180\208\181\208\178\208\176\208\181\209\130 \208\184\209\133 \208\189\208\176 \209\129\208\178\208\190\209\142 \208\179\208\190\208\187\208\190\208\178\209\131\"],[\"SEND\",\"/todo \208\160\208\176\208\183, \209\128\208\176\208\183, \209\128\208\176\208\183*\209\129\209\130\209\131\209\135\208\176 \208\191\208\190 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\209\131.\"],[\"SEND\",\"/do \208\156\208\184\208\186\209\128\208\190\209\132\208\190\208\189 \208\184\209\129\208\191\209\128\208\176\208\178\208\181\208\189 \208\184 \208\179\208\190\209\130\208\190\208\178 \208\186 \209\128\208\176\208\177\208\190\209\130\208\181.\"],[\"SEND\",\"/d [{smi_tag}] - [\208\161\208\156\208\152]: \208\151\208\176\208\189\208\184\208\188\208\176\209\142 \208\189\208\190\208\178\208\190\209\129\209\130\208\189\209\131\209\142 \208\178\208\190\208\187\208\189\209\131.\"],[\"SEND\",\"/news \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162 \208\156\209\131\208\183\209\139\208\186\208\176\208\187\209\140\208\189\208\176\209\143 \208\183\208\176\209\129\209\130\208\176\208\178\208\186\208\176 \209\128\208\176\208\180\208\184\208\190\209\129\209\130\208\176\208\189\209\134\208\184\208\184 {smi_tag} \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\"],[\"SEND\",\"/news \208\148\208\190\208\177\209\128\209\139\208\185 \208\180\208\181\208\189\209\140, \208\180\208\190\209\128\208\190\208\179\208\184\208\181 \209\128\208\176\208\180\208\184\208\190\209\129\208\187\209\131\209\136\208\176\209\130\208\181\208\187\208\184!\"],[\"SEND\",\"/news \208\163 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\208\176 {myrank} - {mynickrus}.\"],[\"SEND\",\"/news \208\161\208\181\208\185\209\135\208\176\209\129 \209\129\208\176\208\188\208\190\208\181 \208\178\209\128\208\181\208\188\209\143 \209\131\208\183\208\189\208\176\209\130\209\140, \208\186\208\176\208\186\208\176\209\143 \208\191\208\190\208\179\208\190\208\180\208\176 \208\182\208\180\209\145\209\130 \208\189\208\176\209\129 \208\180\208\189\209\145\208\188.\"],[\"SEND\",\"/news \208\162\208\181\208\188\208\191\208\181\209\128\208\176\209\130\209\131\209\128\208\176 \208\178\208\190\208\183\208\180\209\131\209\133\208\176 \208\178 \208\180\208\176\208\189\208\189\209\139\208\185 \208\188\208\190\208\188\208\181\208\189\209\130 \209\129\208\190\209\129\209\130\208\176\208\178\208\187\209\143\208\181\209\130 +22\194\176C, \209\129\208\190\208\187\208\189\208\181\209\135\208\189\208\190, \208\189\208\190 \208\178\208\190\208\183\208\188\208\190\208\182\208\189\208\176 \208\191\208\181\209\128\208\181\208\188\208\181\208\189\208\189\208\176\209\143 \208\190\208\177\208\187\208\176\209\135\208\189\208\190\209\129\209\130\209\140.\"],[\"SEND\",\"/news \208\146\208\181\209\130\208\181\209\128 \209\142\208\182\208\189\209\139\208\185, \209\129\208\187\208\176\208\177\209\139\208\185, \208\190\208\186\208\190\208\187\208\190 5 \208\188/\209\129, \208\186\208\190\208\188\209\132\208\190\209\128\209\130\208\189\209\139\208\181 \209\131\209\129\208\187\208\190\208\178\208\184\209\143 \208\180\208\187\209\143 \208\191\209\128\208\190\208\179\209\131\208\187\208\190\208\186.\"],[\"SEND\",\"/news \208\158\209\129\208\176\208\180\208\186\208\190\208\178 \208\189\208\181 \208\190\208\182\208\184\208\180\208\176\208\181\209\130\209\129\209\143, \208\189\208\190 \208\186 \208\178\208\181\209\135\208\181\209\128\209\131 \208\178\208\190\208\183\208\188\208\190\208\182\208\189\209\139 \208\187\209\145\208\179\208\186\208\184\208\181 \208\191\208\190\209\128\209\139\208\178\209\139 \208\178\208\181\209\130\209\128\208\176.\"],[\"SEND\",\"/news \208\149\209\129\208\187\208\184 \208\191\208\187\208\176\208\189\208\184\209\128\208\190\208\178\208\176\208\187\208\184 \208\191\209\128\208\190\208\178\208\181\209\129\209\130\208\184 \208\180\208\181\208\189\209\140 \208\189\208\176 \209\129\208\178\208\181\208\182\208\181\208\188 \208\178\208\190\208\183\208\180\209\131\209\133\208\181 \226\128\148 \208\190\209\130\208\187\208\184\209\135\208\189\208\176\209\143 \208\178\208\190\208\183\208\188\208\190\208\182\208\189\208\190\209\129\209\130\209\140!\"],[\"SEND\",\"/news \208\157\208\176 \209\141\209\130\208\190\208\188 \208\189\208\176\209\136 \208\180\208\189\208\181\208\178\208\189\208\190\208\185 \208\191\209\128\208\190\208\179\208\189\208\190\208\183 \208\183\208\176\208\178\208\181\209\128\209\136\208\176\208\181\209\130\209\129\209\143.\"],[\"SEND\",\"/news \208\161 \208\178\208\176\208\188\208\184 \208\177\209\139\208\187 {myrank} - {mynickrus}. \208\148\208\190 \209\129\208\186\208\190\209\128\209\139\209\133 \208\178\209\129\209\130\209\128\208\181\209\135!\"],[\"SEND\",\"/news \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162 \208\156\209\131\208\183\209\139\208\186\208\176\208\187\209\140\208\189\208\176\209\143 \208\183\208\176\209\129\209\130\208\176\208\178\208\186\208\176 \209\128\208\176\208\180\208\184\208\190\209\129\209\130\208\176\208\189\209\134\208\184\208\184 {smi_tag} \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\"],[\"SEND\",\"/d [{smi_tag}] - [\208\161\208\156\208\152]: \208\158\209\129\208\178\208\190\208\177\208\190\208\182\208\180\208\176\209\142 \208\189\208\190\208\178\208\190\209\129\209\130\208\189\209\131\209\142 \208\178\208\190\208\187\208\189\209\131!\"],[\"SEND\",\"/me \208\189\208\176\208\182\208\184\208\188\208\176\208\181\209\130 \208\189\208\176 \208\189\208\181\208\190\208\177\209\133\208\190\208\180\208\184\208\188\209\139\208\181 \208\186\208\187\208\176\208\178\208\184\209\136\208\184 \208\184 \208\178\209\139\209\133\208\190\208\180\208\184\209\130 \208\184\208\183 \209\141\209\132\208\184\209\128\208\176, \208\191\208\190\209\129\208\187\208\181 \209\135\208\181\208\179\208\190 \208\190\209\130\208\186\208\187\209\142\209\135\208\176\208\181\209\130 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\"],[\"SEND\",\"/do \208\173\209\132\208\184\209\128 \208\190\208\186\208\190\208\189\209\135\208\181\208\189 \208\184 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189 \208\190\209\130\208\186\208\187\209\142\209\135\208\181\208\189.\"],[\"SEND\",\"/me \209\129\208\189\208\184\208\188\208\176\208\181\209\130 \209\129 \208\179\208\190\208\187\208\190\208\178\209\139 \208\189\208\176\209\131\209\136\208\189\208\184\208\186\208\184 \208\184 \208\186\208\187\208\176\208\180\208\181\209\130 \208\184\209\133 \208\189\208\176 \208\188\208\181\209\129\209\130\208\190\"]],\"desc\":\"\208\159\209\128\208\190\208\179\208\189\208\190\208\183 \208\191\208\190\208\179\208\190\208\180\209\139 (\208\180\208\189\208\181\208\178\208\189\208\190\208\185)\",\"send_end_mes\":true,\"delay\":6.0,\"arg\":[],\"cmd\":\"live_weather2\",\"key\":[\"\",{}],\"var\":[{\"name\":\"smi_tag\",\"value\":\"\208\161\208\156\208\152 \208\155\208\161\"}]}",
+"{\"folder\":4,\"UID\":71000010,\"id_element\":10,\"rank\":1,\"act\":[[\"SEND\",\"/me \208\189\208\176\208\182\208\184\208\188\208\176\208\181\209\130 \208\189\208\176 \208\189\208\181\208\190\208\177\209\133\208\190\208\180\208\184\208\188\209\139\208\181 \208\186\208\189\208\190\208\191\208\186\208\184 \208\178 \208\176\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\208\181, \209\130\208\181\208\188 \209\129\208\176\208\188\209\139\208\188 \208\178\208\186\208\187\209\142\209\135\208\176\208\181\209\130 \208\181\208\181\"],[\"SEND\",\"/do \208\144\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\208\176 \208\178\208\186\208\187\209\142\209\135\208\181\208\189\208\176 \208\184 \209\128\208\176\208\177\208\190\209\130\208\176\208\181\209\130 \208\184\209\129\208\191\209\128\208\176\208\178\208\189\208\190.\"],[\"SEND\",\"/me \208\191\209\128\208\190\208\178\208\181\209\128\209\143\208\181\209\130 \208\189\208\176 \208\184\209\129\208\191\209\128\208\176\208\178\208\189\208\190\209\129\209\130\209\140 \208\176\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\209\131 \208\184 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\"],[\"SEND\",\"/me \208\177\208\181\209\128\208\181\209\130 \208\189\208\176\209\131\209\136\208\189\208\184\208\186\208\184 \209\129\208\190 \209\129\209\130\208\190\208\187\208\184\208\186\208\176 \208\184 \208\189\208\176\208\180\208\181\208\178\208\176\208\181\209\130 \208\184\209\133 \208\189\208\176 \209\129\208\178\208\190\209\142 \208\179\208\190\208\187\208\190\208\178\209\131\"],[\"SEND\",\"/todo \208\160\208\176\208\183, \209\128\208\176\208\183, \209\128\208\176\208\183*\209\129\209\130\209\131\209\135\208\176 \208\191\208\190 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\209\131.\"],[\"SEND\",\"/do \208\156\208\184\208\186\209\128\208\190\209\132\208\190\208\189 \208\184\209\129\208\191\209\128\208\176\208\178\208\181\208\189 \208\184 \208\179\208\190\209\130\208\190\208\178 \208\186 \209\128\208\176\208\177\208\190\209\130\208\181.\"],[\"SEND\",\"/d [{smi_tag}] - [\208\161\208\156\208\152]: \208\151\208\176\208\189\208\184\208\188\208\176\209\142 \208\189\208\190\208\178\208\190\209\129\209\130\208\189\209\131\209\142 \208\178\208\190\208\187\208\189\209\131.\"],[\"SEND\",\"/news \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162 \208\156\209\131\208\183\209\139\208\186\208\176\208\187\209\140\208\189\208\176\209\143 \208\183\208\176\209\129\209\130\208\176\208\178\208\186\208\176 \209\128\208\176\208\180\208\184\208\190\209\129\209\130\208\176\208\189\209\134\208\184\208\184 {smi_tag} \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\"],[\"SEND\",\"/news \208\148\208\190\208\177\209\128\209\139\208\185 \208\178\208\181\209\135\208\181\209\128, \208\180\208\190\209\128\208\190\208\179\208\184\208\181 \209\128\208\176\208\180\208\184\208\190\209\129\208\187\209\131\209\136\208\176\209\130\208\181\208\187\208\184!\"],[\"SEND\",\"/news \208\163 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\208\176 {myrank} - {mynickrus}.\"],[\"SEND\",\"/news \208\152 \208\178 \208\189\208\176\209\136\208\181\208\188 \208\178\208\181\209\135\208\181\209\128\208\189\208\181\208\188 \209\141\209\132\208\184\209\128\208\181 \209\128\208\181\209\135\209\140 \208\191\208\190\208\185\208\180\209\145\209\130 \208\190 \208\191\209\128\208\190\208\179\208\189\208\190\208\183\208\181 \208\191\208\190\208\179\208\190\208\180\209\139.\"],[\"SEND\",\"/news \208\161\208\181\208\185\209\135\208\176\209\129 \209\143 \208\178\208\176\208\188 \208\183\208\176\209\135\208\184\209\130\208\176\209\142, \209\135\209\130\208\190 \208\179\208\190\208\178\208\190\209\128\209\143\209\130 \208\189\208\176\208\188 \208\189\208\176\209\136\208\184 \209\129\208\184\208\189\208\190\208\191\209\130\208\184\208\186\208\184...\"],[\"SEND\",\"/news \208\146 21:52 \208\191\209\128\208\181\208\180\208\191\208\190\208\187\208\176\208\179\208\176\208\181\209\130\209\129\209\143 \208\191\208\181\209\129\209\135\208\176\208\189\208\176\209\143 \208\177\209\131\209\128\209\143, \208\186\208\190\209\130\208\190\209\128\208\176\209\143 \208\191\209\128\208\190\208\180\208\187\208\184\209\130\209\129\209\143 \208\178\209\129\208\181\208\179\208\190 \208\189\208\181\209\129\208\186\208\190\208\187\209\140\208\186\208\190 \208\188\208\184\208\189\209\131\209\130.\"],[\"SEND\",\"/news \208\146 \209\129\208\178\209\143\208\183\208\184 \209\129 \209\141\209\130\208\184\208\188 \208\191\209\128\208\190\209\129\208\184\208\188 \208\178\208\176\209\129 \208\190\209\129\209\130\208\176\209\130\209\140\209\129\209\143 \208\180\208\190\208\188\208\176 \208\184 \208\191\208\187\208\190\209\130\208\189\208\190 \208\183\208\176\208\186\209\128\209\139\209\130\209\140 \208\190\208\186\208\189\208\176 \208\184 \208\180\208\178\208\181\209\128\208\184.\"],[\"SEND\",\"/news \208\162\208\176\208\186\208\182\208\181 \208\178 \209\128\208\176\208\185\208\190\208\189\208\181 \208\159\208\176\208\187\208\190\208\188\208\184\208\189\208\190 \208\154\209\128\208\184\209\130 \208\183\208\176\208\188\208\181\209\135\208\181\208\189\208\190 \209\130\208\190\209\128\208\189\208\176\208\180\208\190.\"],[\"SEND\",\"/news \208\159\209\128\208\184\208\183\209\139\208\178\208\176\208\181\208\188 \208\146\208\176\209\129 \208\184\208\183\208\177\208\181\208\179\208\176\209\130\209\140 \208\191\208\190\208\181\208\183\208\180\208\190\208\186 \208\178 \209\141\209\130\208\190\209\130 \209\128\208\176\208\185\208\190\208\189 \208\168\209\130\208\176\209\130\208\176.\"],[\"SEND\",\"/news \208\152 \209\131\208\182\208\181 \208\178 22:10 \208\189\208\176\209\129 \208\190\208\182\208\184\208\180\208\176\208\181\209\130 \209\129\208\191\208\190\208\186\208\190\208\185\208\189\208\176\209\143, \208\189\208\190\209\135\208\189\208\176\209\143 \208\191\208\190\208\179\208\190\208\180\208\176.\"],[\"SEND\",\"/news \208\157\208\190 \208\189\208\181 \209\129\209\130\208\190\208\184\209\130 \209\130\208\176\208\186 \209\129\208\184\208\187\209\140\208\189\208\190 \209\128\208\176\208\180\208\190\208\178\208\176\209\130\209\140\209\129\209\143, \208\177\208\187\208\184\208\182\208\181 \208\186 \208\189\208\190\209\135\208\184 \209\135\208\181\209\128\208\181\208\180\208\190\208\178\208\176\208\189\208\184\208\181 \209\129\208\191\208\190\208\186\208\190\208\185\208\189\208\190\208\185 \208\191\208\190\208\179\208\190\208\180\209\139 \208\184 \208\191\208\181\209\129\209\135\208\176\208\189\208\190\208\185 \208\177\209\131\209\128\208\184\"],[\"SEND\",\"/news \208\191\209\128\208\190\208\180\208\190\208\187\208\182\208\184\209\130\209\129\209\143.\"],[\"SEND\",\"/news \208\161 \209\135\208\181\208\188 \209\141\209\130\208\190 \209\129\208\178\209\143\208\183\208\176\208\189\208\190 - \208\189\208\181\208\184\208\183\208\178\208\181\209\129\209\130\208\189\208\190! \208\157\208\190 \208\188\209\139 \208\191\208\190\208\191\209\139\209\130\208\176\208\181\208\188\209\129\209\143 \209\131\208\178\208\181\208\180\208\190\208\188\208\184\209\130\209\140 \208\146\208\176\209\129 \208\190\208\177 \208\184\208\183\208\188\208\181\208\189\208\181\208\189\208\184\209\143\209\133 \208\186\208\176\208\186 \208\188\208\190\208\182\208\189\208\190 \209\129\208\186\208\190\209\128\208\181\208\181.\"],[\"SEND\",\"/news \208\144 \208\189\208\176 \209\141\209\130\208\190\208\188 \208\189\208\176\209\136 \209\141\209\132\208\184\209\128 \208\191\208\190\208\180\209\133\208\190\208\180\208\184\209\130 \208\186 \208\186\208\190\208\189\209\134\209\131.\"],[\"SEND\",\"/news \208\161 \208\178\208\176\208\188\208\184 \208\177\209\139\208\187 {myrank} - {mynickrus}.\"],[\"SEND\",\"/news \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162 \208\156\209\131\208\183\209\139\208\186\208\176\208\187\209\140\208\189\208\176\209\143 \208\183\208\176\209\129\209\130\208\176\208\178\208\186\208\176 \209\128\208\176\208\180\208\184\208\190\209\129\209\130\208\176\208\189\209\134\208\184\208\184 {smi_tag} \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\"],[\"SEND\",\"/d [{smi_tag}] - [\208\161\208\156\208\152]: \208\158\209\129\208\178\208\190\208\177\208\190\208\182\208\180\208\176\209\142 \208\189\208\190\208\178\208\190\209\129\209\130\208\189\209\131\209\142 \208\178\208\190\208\187\208\189\209\131!\"],[\"SEND\",\"/me \208\189\208\176\208\182\208\184\208\188\208\176\208\181\209\130 \208\189\208\176 \208\189\208\181\208\190\208\177\209\133\208\190\208\180\208\184\208\188\209\139\208\181 \208\186\208\187\208\176\208\178\208\184\209\136\208\184 \208\184 \208\178\209\139\209\133\208\190\208\180\208\184\209\130 \208\184\208\183 \209\141\209\132\208\184\209\128\208\176, \208\191\208\190\209\129\208\187\208\181 \209\135\208\181\208\179\208\190 \208\190\209\130\208\186\208\187\209\142\209\135\208\176\208\181\209\130 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\"],[\"SEND\",\"/do \208\173\209\132\208\184\209\128 \208\190\208\186\208\190\208\189\209\135\208\181\208\189 \208\184 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189 \208\190\209\130\208\186\208\187\209\142\209\135\208\181\208\189.\"],[\"SEND\",\"/me \209\129\208\189\208\184\208\188\208\176\208\181\209\130 \209\129 \208\179\208\190\208\187\208\190\208\178\209\139 \208\189\208\176\209\131\209\136\208\189\208\184\208\186\208\184 \208\184 \208\186\208\187\208\176\208\180\208\181\209\130 \208\184\209\133 \208\189\208\176 \208\188\208\181\209\129\209\130\208\190\"]],\"desc\":\"\208\159\209\128\208\190\208\179\208\189\208\190\208\183 \208\191\208\190\208\179\208\190\208\180\209\139 (\208\178\208\181\209\135\208\181\209\128\208\189\208\184\208\185 \209\130\208\190\209\128\208\189\208\176\208\180\208\190)\",\"send_end_mes\":true,\"delay\":6.0,\"arg\":[],\"cmd\":\"live_weather3\",\"key\":[\"\",{}],\"var\":[{\"name\":\"smi_tag\",\"value\":\"\208\161\208\156\208\152 \208\155\208\161\"}]}",
+"{\"folder\":4,\"UID\":71000011,\"id_element\":11,\"rank\":1,\"act\":[[\"SEND\",\"/me \208\189\208\176\208\182\208\184\208\188\208\176\208\181\209\130 \208\189\208\176 \208\189\208\181\208\190\208\177\209\133\208\190\208\180\208\184\208\188\209\139\208\181 \208\186\208\189\208\190\208\191\208\186\208\184 \208\178 \208\176\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\208\181, \209\130\208\181\208\188 \209\129\208\176\208\188\209\139\208\188 \208\178\208\186\208\187\209\142\209\135\208\176\208\181\209\130 \208\181\208\181\"],[\"SEND\",\"/do \208\144\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\208\176 \208\178\208\186\208\187\209\142\209\135\208\181\208\189\208\176 \208\184 \209\128\208\176\208\177\208\190\209\130\208\176\208\181\209\130 \208\184\209\129\208\191\209\128\208\176\208\178\208\189\208\190.\"],[\"SEND\",\"/me \208\191\209\128\208\190\208\178\208\181\209\128\209\143\208\181\209\130 \208\189\208\176 \208\184\209\129\208\191\209\128\208\176\208\178\208\189\208\190\209\129\209\130\209\140 \208\176\208\191\208\191\208\176\209\128\208\176\209\130\209\131\209\128\209\131 \208\184 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\"],[\"SEND\",\"/me \208\177\208\181\209\128\208\181\209\130 \208\189\208\176\209\131\209\136\208\189\208\184\208\186\208\184 \209\129\208\190 \209\129\209\130\208\190\208\187\208\184\208\186\208\176 \208\184 \208\189\208\176\208\180\208\181\208\178\208\176\208\181\209\130 \208\184\209\133 \208\189\208\176 \209\129\208\178\208\190\209\142 \208\179\208\190\208\187\208\190\208\178\209\131\"],[\"SEND\",\"/todo \208\160\208\176\208\183, \209\128\208\176\208\183, \209\128\208\176\208\183*\209\129\209\130\209\131\209\135\208\176 \208\191\208\190 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\209\131.\"],[\"SEND\",\"/do \208\156\208\184\208\186\209\128\208\190\209\132\208\190\208\189 \208\184\209\129\208\191\209\128\208\176\208\178\208\181\208\189 \208\184 \208\179\208\190\209\130\208\190\208\178 \208\186 \209\128\208\176\208\177\208\190\209\130\208\181.\"],[\"SEND\",\"/d [{smi_tag}] - [\208\161\208\156\208\152]: \208\151\208\176\208\189\208\184\208\188\208\176\209\142 \209\141\209\132\208\184\209\128\208\189\209\131\209\142 \208\178\208\190\208\187\208\189\209\131.\"],[\"SEND\",\"/news \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162 \208\156\209\131\208\183\209\139\208\186\208\176\208\187\209\140\208\189\208\176\209\143 \208\183\208\176\209\129\209\130\208\176\208\178\208\186\208\176 \209\128\208\176\208\180\208\184\208\190\209\129\209\130\208\176\208\189\209\134\208\184\208\184 {smi_tag} \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\"],[\"SEND\",\"/news [\208\152\208\189\209\130\208\181\209\128\208\178\209\140\209\142]: \208\151\208\180\209\128\208\176\208\178\209\129\209\130\208\178\209\131\208\185\209\130\208\181, \209\131\208\178\208\176\208\182\208\176\208\181\208\188\209\139\208\181 \209\128\208\176\208\180\208\184\208\190\209\129\208\187\209\131\209\136\208\176\209\130\208\181\208\187\208\184!\"],[\"SEND\",\"/news [\208\152\208\189\209\130\208\181\209\128\208\178\209\140\209\142]: \208\163 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\208\176 - {mynickrus}!\"],[\"SEND\",\"/news [\208\152\208\189\209\130\208\181\209\128\208\178\209\140\209\142]: \208\161\208\181\208\179\208\190\208\180\208\189\209\143 \209\131 \208\189\208\176\209\129 \208\178 \208\179\208\190\209\129\209\130\209\143\209\133 \208\190\209\129\208\190\208\177\209\139\208\185 \208\179\208\190\209\129\209\130\209\140 \208\189\208\176 \208\184\208\189\209\130\208\181\209\128\208\178\209\140\209\142...\"],[\"SEND\",\"/news [\208\152\208\189\209\130\208\181\209\128\208\178\209\140\209\142]: \208\146\208\190\208\183\208\188\208\190\208\182\208\189\208\190 \208\188\208\189\208\190\208\179\208\184\208\181 \208\184\208\183 \208\178\208\176\209\129 \208\180\208\176\208\182\208\181 \208\183\208\189\208\176\209\142\209\130 \208\181\208\179\208\190, \208\184 \209\130\208\176\208\186, \208\189\208\176\209\136 \208\179\208\190\209\129\209\130\209\140 \209\141\209\130\208\190 ...\"]],\"desc\":\"\208\152\208\189\209\130\208\181\209\128\208\178\209\140\209\142 (\208\189\208\176\209\135\208\176\208\187\208\190)\",\"send_end_mes\":true,\"delay\":6.0,\"arg\":[],\"cmd\":\"live_int1\",\"key\":[\"\",{}],\"var\":[{\"name\":\"smi_tag\",\"value\":\"\208\161\208\156\208\152 \208\155\208\161\"}]}",
+"{\"folder\":4,\"UID\":71000012,\"id_element\":12,\"rank\":1,\"act\":[[\"SEND\",\"/news [\208\152\208\189\209\130\208\181\209\128\208\178\209\140\209\142]: \208\152 \208\189\208\176\209\136 \209\141\209\132\208\184\209\128 \208\186 \209\129\208\190\208\182\208\176\208\187\208\181\208\189\208\184\209\142 \208\191\208\190\208\180\209\133\208\190\208\180\208\184\209\130 \208\186 \208\186\208\190\208\189\209\134\209\131.\"],[\"SEND\",\"/news [\208\159\209\128\208\181\209\132\208\184\208\186\209\129]: \208\161 \208\178\208\176\208\188\208\184 \208\177\209\139\208\187 \208\175 - {mynickrus}.\"],[\"SEND\",\"/news [\208\152\208\189\209\130\208\181\209\128\208\178\209\140\209\142]: \208\148\208\190 \209\129\208\178\208\184\208\180\208\176\208\189\208\184\209\143, \209\136\209\130\208\176\209\130! \208\157\208\181 \208\191\208\181\209\128\208\181\208\186\208\187\209\142\209\135\208\176\208\185\209\130\208\181\209\129\209\140!\"],[\"SEND\",\"/news \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162 \208\156\209\131\208\183\209\139\208\186\208\176\208\187\209\140\208\189\208\176\209\143 \208\183\208\176\209\129\209\130\208\176\208\178\208\186\208\176 \209\128\208\176\208\180\208\184\208\190\209\129\209\130\208\176\208\189\209\134\208\184\208\184 {smi_tag} \226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\194\176\226\128\162\"],[\"SEND\",\"/d [{smi_tag}] - [\208\161\208\156\208\152]: \208\158\209\129\208\178\208\190\208\177\208\190\208\182\208\180\208\176\209\142 \209\141\209\132\208\184\209\128\208\189\209\131\209\142 \208\178\208\190\208\187\208\189\209\131!\"],[\"SEND\",\"/me \208\189\208\176\208\182\208\184\208\188\208\176\208\181\209\130 \208\189\208\176 \208\189\208\181\208\190\208\177\209\133\208\190\208\180\208\184\208\188\209\139\208\181 \208\186\208\187\208\176\208\178\208\184\209\136\208\184 \208\184 \208\178\209\139\209\133\208\190\208\180\208\184\209\130 \208\184\208\183 \209\141\209\132\208\184\209\128\208\176, \208\191\208\190\209\129\208\187\208\181 \209\135\208\181\208\179\208\190 \208\190\209\130\208\186\208\187\209\142\209\135\208\176\208\181\209\130 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189\"],[\"SEND\",\"/do \208\173\209\132\208\184\209\128 \208\190\208\186\208\190\208\189\209\135\208\181\208\189 \208\184 \208\188\208\184\208\186\209\128\208\190\209\132\208\190\208\189 \208\190\209\130\208\186\208\187\209\142\209\135\208\181\208\189.\"],[\"SEND\",\"/me \209\129\208\189\208\184\208\188\208\176\208\181\209\130 \209\129 \208\179\208\190\208\187\208\190\208\178\209\139 \208\189\208\176\209\131\209\136\208\189\208\184\208\186\208\184 \208\184 \208\186\208\187\208\176\208\180\208\181\209\130 \208\184\209\133 \208\189\208\176 \208\188\208\181\209\129\209\130\208\190\"]],\"desc\":\"\208\152\208\189\209\130\208\181\209\128\208\178\209\140\209\142 (\208\186\208\190\208\189\208\181\209\134)\",\"send_end_mes\":true,\"delay\":6.0,\"arg\":[],\"cmd\":\"live_int2\",\"key\":[\"\",{}],\"var\":[{\"name\":\"smi_tag\",\"value\":\"\208\161\208\156\208\152 \208\155\208\161\"}]}"
+}
+SMI.fastmenu={["ads"]=false,["zd"]=true,["go"]=true,["expel"]=true,["live_sobes"]=false,["live_mp1"]=false,["live_mp2"]=false,["live_weather1"]=false,["live_weather2"]=false,["live_weather3"]=false,["live_int1"]=false,["live_int2"]=false}
+
+return SMI
+
+end)()
+--> [SH-SMI-End]
+--> [SH-SMI]
+SMI.cmd_defoult_json_for_smi = {
+    [1] = [=[{"folder":4,"UID":71000001,"id_element":1,"rank":1,"act":[["SEND","/newsredak"]],"desc":"Открыть список обьявлений","send_end_mes":true,"delay":2.0,"arg":[],"cmd":"ads","key":["",{}],"var":[{"name":"smi_tag","value":"СМИ ЛС"}]}]=], --> Открыть список обьявлений
+    [2] = [=[{"folder":4,"UID":71000002,"id_element":2,"rank":1,"act":[["SEND","Здравствуйте, я {mynickrus} - {myrank} {smi_tag}"],["SEND","Чем я могу Вам помочь?"]],"desc":"Привествие игрока","send_end_mes":true,"delay":2.0,"arg":[],"cmd":"zd","key":["",{}],"var":[{"name":"smi_tag","value":"СМИ ЛС"}]}]=], --> Привествие игрока
+    [3] = [=[{"folder":4,"UID":71000003,"id_element":3,"rank":1,"act":[["SEND","Хорошо {getplnick[{arg1}]}, следуйте за мной."]],"desc":"Позвать игрока за собой","send_end_mes":true,"delay":2.0,"arg":[{"desc":"id игрока","name":"arg1","type":2}],"cmd":"go","key":["",{}],"var":[{"name":"smi_tag","value":"СМИ ЛС"}]}]=], --> Позвать игрока за собой
+    [4] = [=[{"folder":4,"UID":71000004,"id_element":4,"rank":1,"act":[["SEND","Вы больше не можете здесь находится, я выгоняю вас из здания!"],["SEND","/me схватив человека ведёт к выходу из здания и закрывает за ним дверь"],["SEND","/expel {arg1} Н.П.Р."]],"desc":"Выгнать игрока из здания","send_end_mes":true,"delay":2.0,"arg":[{"desc":"id игрока","name":"arg1","type":2}],"cmd":"expel","key":["",{}],"var":[{"name":"smi_tag","value":"СМИ ЛС"}]}]=], --> Выгнать игрока из здания
+    [5] = [=[{"folder":4,"UID":71000005,"id_element":5,"rank":1,"act":[["SEND","/me нажимает на необходимые кнопки в аппаратуре, тем самым включает ее"],["SEND","/do Аппаратура включена и работает исправно."],["SEND","/me проверяет на исправность аппаратуру и микрофон"],["SEND","/me берет наушники со столика и надевает их на свою голову"],["SEND","/todo Раз, раз, раз*стуча по микрофону."],["SEND","/do Микрофон исправен и готов к работе."],["SEND","/d [{smi_tag}] - [СМИ]: Занимаю новостную волну."],["SEND","/news •°•°•°•°• Музыкальная заставка радиостанции {smi_tag} •°•°•°•°•"],["SEND","/news [Собеседование]: Доброго времени суток, уважаемые граждане Штата!"],["SEND","/news [Собеседование]: С Вами - Я, {myrank} - {mynickrus}."],["SEND","/news [Собеседование]: Давно мечтали изменить свою жизнь в лучшую сторону?"],["SEND","/news [Собеседование]: Поставить новые и не запланированные цели?"],["SEND","/news [Собеседование]: Спешу Вас обрадовать! Ведь именно сейчас ..."],["SEND","/news [Собеседование]: ... проходит собеседование в Радиоцентр {smi_tag}!"],["SEND","/news [Собеседование]: Что нужно иметь для прохождения собеседования?"],["SEND","/news [Собеседование]: Критерии очень просты, при себе необходимо иметь: ..."],["SEND","/news [Собеседование]: ... Паспорт, мед. карту с отметкой Полностью здоров"],["SEND","/news [Собеседование]: Ведь именно у нас: Доброе и отзывчивое начальство ..."],["SEND","/news [Собеседование]: ... достойный карьерный рост и высокие зарплаты!"],["SEND","/news [Собеседование]: Заинтересовавшихся пройти собеседование ожидаем в ..."],["SEND","/news [Собеседование]: ... холле главного офиса {smi_tag}."],["SEND","/news [Собеседование]: А на этом наш эфир подходит к концу!"],["SEND","/news [Собеседование]: С Вами был - Я, {mynickrus}. До скорых встреч!"],["SEND","/news •°•°•°•°• Музыкальная заставка радиостанции {smi_tag} •°•°•°•°•"],["SEND","/d [{smi_tag}] - [СМИ]: Освобождаю новостную волну!"],["SEND","/me нажимает на необходимые клавиши и выходит из эфира, после чего отключает микрофон"],["SEND","/do Эфир окончен и микрофон отключен."],["SEND","/me снимает с головы наушники и кладет их на место"]],"desc":"Собеседование","send_end_mes":true,"delay":6.0,"arg":[],"cmd":"live_sobes","key":["",{}],"var":[{"name":"smi_tag","value":"СМИ ЛС"}]}]=], --> Собеседование
+    [6] = [=[{"folder":4,"UID":71000006,"id_element":6,"rank":1,"act":[["SEND","/me нажимает на необходимые кнопки в аппаратуре, тем самым включает ее"],["SEND","/do Аппаратура включена и работает исправно."],["SEND","/me проверяет на исправность аппаратуру и микрофон"],["SEND","/me берет наушники со столика и надевает их на свою голову"],["SEND","/todo Раз, раз, раз*стуча по микрофону."],["SEND","/do Микрофон исправен и готов к работе."],["SEND","/d [{smi_tag}] - [СМИ]: Занимаю эфирную волну! Просьба не перебивать."],["SEND","/news •°•°•°•° Музыкальная заставка радиостанции {smi_tag} •°•°•°•°•"],["SEND","/news [Викторина]: Добрый день, уважаемые радиослушатели!"],["SEND","/news [Викторина]: У микрофона - {mynickrus}!"],["SEND","/news [Викторина]: Сегодня мы проведём - Столицы."],["SEND","/news [Викторина]: Суть викторины такова: Я говорю вам страну, А вы мне её столицу."],["SEND","/news [Викторина]: Ответы присылать на номер студии, его вы можете найти..."],["SEND","/news [Викторина]: ...в своём телефоне, в разделе: Контакты."],["SEND","/news [Викторина]: Призовой Фонд сегодня составляет целый 1 милион долларов!"],["SEND","/news [Викторина]: Ну что же, давайте начинать."],["SEND","/news [Викторина]: Открывает сегодняшний марафон стран поистине прекрасное государство."],["SEND","/news [Викторина]: Страна, которая подарила миру необычную поп культуру. И это..."],["SEND","/news [Викторина]: ...Республика Корея. Или как её называют еще - Южная Корея."],["WAIT_ENTER"],["SEND","/news [Викторина]: Стоп! Наша студия получила правильный ответ."],["SEND","/news [Викторина]: Правильный ответ - Сеул..."],["SEND","/news [Викторина]: ...густо населённый город с миллионом развлечений на любой вкус."],["SEND","/news [Викторина]: Первый правильный ответ мы получили от гражданина..."],["WAIT_ENTER"],["SEND","/news [Викторина]: Продолжаем. Следующее Государство известно во всём мире как страна футбола..."],["SEND","/news [Викторина]: ...и самбы - Бразилия."],["WAIT_ENTER"],["SEND","/news [Викторина]: Стоп!"],["SEND","/news [Викторина]: Как бы абсурдно это не звучало, столица страны Бразилия - Бразилиа."],["SEND","/news [Викторина]: Ответов было много... Но самым быстрым оказался гражданин..."],["WAIT_ENTER"],["SEND","/news [Викторина]: Большую часть следующего государства занимают трудно проходимые Джунгли..."],["SEND","/news [Викторина]: Я говорю о Вьетнаме."],["WAIT_ENTER"],["SEND","/news [Викторина]: На студию поступил правильный ответ!"],["SEND","/news [Викторина]: Столицей Вьетнама является город Ханой."],["SEND","/news [Викторина]: Правильный ответ нам дал гражданин..."],["WAIT_ENTER"],["SEND","/news [Викторина]: Вы, уважаемый радиослушатель, и правда не прогуливали географию в школе."],["SEND","/news [Викторина]: Именно в этой стране находится действующий вулкан 'Кракатау'."],["SEND","/news [Викторина]: ...Индонезия."],["WAIT_ENTER"],["SEND","/news [Викторина]: Стоп!"],["SEND","/news [Викторина]: И... Правильный ответ... Джакарта."],["SEND","/news [Викторина]: Город контрастов, в котором переплелись разные языки и культуры..."],["SEND","/news [Викторина]: ...богатство и бедность."],["SEND","/news [Викторина]: Уверен с этим городом знаком наш слушатель под именем..."],["WAIT_ENTER"],["SEND","/news [Викторина]: Ведь именно он и дал правильный ответ!"],["SEND","/news [Викторина]: Густые леса, скалистые острова, горнолыжные курорты. Это всё про..."],["SEND","/news [Викторина]: ...страну - Финляндия."],["WAIT_ENTER"],["SEND","/news [Викторина]: Стоп! Наша студия получила правильный ответ."],["SEND","/news [Викторина]: Правильным ответом является - Хельсинки! И этот ответ дал штата с именем..."],["WAIT_ENTER"],["SEND","/news [Викторина]: Больше всего об этой стране знают лыжники и сноубордисты..."],["SEND","/news [Викторина]: ...Австрия."],["SEND","/news [Викторина]: На студию поступил правильный ответ!"],["SEND","/news [Викторина]: Любой разговор об Австрии всегда сводится к ее столице, и не спроста."],["SEND","/news [Викторина]: Ведь 'Вена' - крупнейший культурно-исторический центр Европы."],["SEND","/news [Викторина]: Первым правильный ответ в студию прислал гражданин с именем..."],["WAIT_ENTER"],["SEND","/news [Викторина]: И так, сейчас я озвучу победителя нашей викторины, вы готовы?"],["WAIT_ENTER"],["SEND","/news [Викторина]: Просим победителя приехать к нам за наградой..."],["SEND","/news [Викторина]: На этом наша викторина окончена, спасибо всем вам за участие!"],["SEND","/news •°•°•°•°• Музыкальная заставка радиостанции {smi_tag} •°•°•°•°•"],["SEND","/d [{smi_tag}] - [СМИ]: Освобождаю эфирную волну!"],["SEND","/me нажимает на необходимые клавиши и выходит из эфира, после чего отключает микрофон"],["SEND","/do Эфир окончен и микрофон отключен."],["SEND","/me снимает с головы наушники и кладет их на место"]],"desc":"Викторина \"Столицы\"","send_end_mes":true,"delay":6.0,"arg":[],"cmd":"live_mp1","key":["",{}],"var":[{"name":"smi_tag","value":"СМИ ЛС"}]}]=], --> Викторина "Столицы"
+    [7] = [=[{"folder":4,"UID":71000007,"id_element":7,"rank":1,"act":[["SEND","/me нажимает на необходимые кнопки в аппаратуре, тем самым включает ее"],["SEND","/do Аппаратура включена и работает исправно."],["SEND","/me проверяет на исправность аппаратуру и микрофон"],["SEND","/me берет наушники со столика и надевает их на свою голову"],["SEND","/todo Раз, раз, раз*стуча по микрофону."],["SEND","/do Микрофон исправен и готов к работе."],["SEND","/d [{smi_tag}] - [СМИ]: Занимаю эфирную волну."],["SEND","/news •°•°•°•°• Музыкальная заставка радиостанции {smi_tag} •°•°•°•°•"],["SEND","/news [Викторина]: Добрый день, уважаемые радиослушатели!"],["SEND","/news [Викторина]: У микрофона - {mynickrus}!"],["SEND","/news [Викторина]: Сегодня мы проведём викторину - Математика."],["SEND","/news [Викторина]: Суть викторины: Я говорю вам примеры, а вы мне ответы на них."],["SEND","/news [Викторина]: В примерах могут использоваться такие операторы, как..."],["SEND","/news [Викторина]: ...сложение +, умножение *, вычитание -, деление /."],["SEND","/news [Викторина]: Ответы присылать на номер студии, его вы можете найти..."],["SEND","/news [Викторина]: ...в своём телефоне, в разделе: Контакты."],["SEND","/news [Викторина]: Призовой Фонд сегодня составляет аж целых 500.000$!"],["SEND","/news [Викторина]: Ну что же, давайте начинать."],["SEND","/news [Викторина]: Первый пример..."],["SEND","/news [Викторина]: ... '3 + 3 * 3'."],["WAIT_ENTER"],["SEND","/news [Викторина]: Стоп! На студию поступил верный ответ."],["SEND","/news [Викторина]: Правильный ответ - '12'."],["SEND","/news [Викторина]: Верный ответ нам дал гражданин с именем ..."],["WAIT_ENTER"],["SEND","/news [Викторина]: Мы только начинаем разгоняться..."],["SEND","/news [Викторина]: ... '66 - 44 + 1'."],["WAIT_ENTER"],["SEND","/news [Викторина]: Стоп!"],["SEND","/news [Викторина]: Корректным ответом является - '23'."],["SEND","/news [Викторина]: Первый правильный ответ мы получили от граждана ..."],["WAIT_ENTER"],["SEND","/news [Викторина]: Следующий пример..."],["SEND","/news [Викторина]: ... '35 + 75'."],["SEND","/news [Викторина]: И... У нас есть корректный ответ!"],["SEND","/news [Викторина]: И так, правильный ответ '110', и мы получили этот ответ от гражданина ..."],["WAIT_ENTER"],["SEND","/news [Викторина]: Без лишних слов, следующий пример..."],["SEND","/news [Викторина]: ... '25 - 28 + 1'."],["WAIT_ENTER"],["SEND","/news [Викторина]: Стоп!"],["SEND","/news [Викторина]: Не ожидали отрицательных чисел в ответе? Правильный ответ - '-2'."],["SEND","/news [Викторина]: Этот ответ нам подарил граждинин с именем ..."],["WAIT_ENTER"],["SEND","/news [Викторина]: Давайте добавим разнообразия. Я загадаю пример при помощи..."],["SEND","/news [Викторина]: ...римских чисел. Ответ должен быть в виде римского числа!"],["SEND","/news [Викторина]: ... 'X - IV'."],["WAIT_ENTER"],["SEND","/news [Викторина]: Стоп! На студию поступил правильный ответ!"],["SEND","/news [Викторина]: Корректным ответом является - 'VI'."],["SEND","/news [Викторина]: Самым быстрым был граждинин ..."],["WAIT_ENTER"],["SEND","/news [Викторина]: Опять римские числа."],["SEND","/news [Викторина]: ... 'XV - VIII'."],["WAIT_ENTER"],["SEND","/news [Викторина]: Стоп!"],["SEND","/news [Викторина]: 'VII' - верный ответ."],["SEND","/news [Викторина]: Этот ответ нам подарил гражданин штата -"],["WAIT_ENTER"],["SEND","/news [Викторина]: И... Последний пример с римскими числами на сегодня."],["SEND","/news [Викторина]: ... 'XII - III'."],["WAIT_ENTER"],["SEND","/news [Викторина]: Стоп! Наша студия получила правильный ответ."],["SEND","/news [Викторина]: Верный ответ - 'IX'. А первый ответчик - гражданин ..."],["WAIT_ENTER"],["SEND","/news [Викторина]: И так, сейчас я озвучу победителя нашей викторины, вы готовы?"],["WAIT_ENTER"],["SEND","/news [Викторина]: Просим победителя приехать к нам за наградой..."],["SEND","/news [Викторина]: На этом наша викторина окончена, спасибо всем вам за участие!/news •°•°•°•°• Музыкальная"],["SEND","/news заставка радиостанции {smi_tag} •°•°•°•°•"],["SEND","/d [{smi_tag}] - [СМИ]: Освобождаю эфирную волну!"],["SEND","/me нажимает на необходимые клавиши и выходит из эфира, после чего отключает микрофон"],["SEND","/do Эфир окончен и микрофон отключен."],["SEND","/me снимает с головы наушники и кладет их на место"]],"desc":"Викторина \"Математика\"","send_end_mes":true,"delay":6.0,"arg":[],"cmd":"live_mp2","key":["",{}],"var":[{"name":"smi_tag","value":"СМИ ЛС"}]}]=], --> Викторина "Математика"
+    [8] = [=[{"folder":4,"UID":71000008,"id_element":8,"rank":1,"act":[["SEND","/me нажимает на необходимые кнопки в аппаратуре, тем самым включает ее"],["SEND","/do Аппаратура включена и работает исправно."],["SEND","/me проверяет на исправность аппаратуру и микрофон"],["SEND","/me берет наушники со столика и надевает их на свою голову"],["SEND","/todo Раз, раз, раз*стуча по микрофону."],["SEND","/do Микрофон исправен и готов к работе."],["SEND","/d [{smi_tag}] - [СМИ]: Занимаю новостную волну."],["SEND","/news •°•°•°•°• Музыкальная заставка радиостанции {smi_tag} •°•°•°•°•"],["SEND","/news Доброе утро, уважаемые радиослушатели!"],["SEND","/news У микрофона {myrank} - {mynickrus}."],["SEND","/news Сегодняшний день начался с пасмурной погоды и дождя."],["SEND","/news Синоптики сообщают, что осадки продлятся до полудня, так что не забудьте взять зонт!"],["SEND","/news Ветер северо-западный, умеренный, но может усиливаться порывами до 15 м/c."],["SEND","/news Температура воздуха +16°C, однако ощущается как +13°C."],["SEND","/news Внимание водителям: дороги могут быть скользкими, соблюдайте дистанцию!"],["SEND","/news Ближе к обеду тучи начнут рассеиваться, а дождь прекратится."],["SEND","/news А пока держитесь теплее и не забывайте наслаждаться свежестью после дождя!"],["SEND","/news На этом наш утренний прогноз погоды завершается."],["SEND","/news С вами был {myrank} - {mynickrus}."],["SEND","/news •°•°•°•°• Музыкальная заставка радиостанции {smi_tag} •°•°•°•°•"],["SEND","/d [{smi_tag}] - [СМИ]: Освобождаю новостную волну!"],["SEND","/me нажимает на необходимые клавиши и выходит из эфира, после чего отключает микрофон"],["SEND","/do Эфир окончен и микрофон отключен."],["SEND","/me снимает с головы наушники и кладет их на место"]],"desc":"Прогноз погоды (утренний дождь)","send_end_mes":true,"delay":2.0,"arg":[],"cmd":"live_weather1","key":["",{}],"var":[{"name":"smi_tag","value":"СМИ ЛС"}]}]=], --> Прогноз погоды (утренний дождь)
+    [9] = [=[{"folder":4,"UID":71000009,"id_element":9,"rank":1,"act":[["SEND","/me нажимает на необходимые кнопки в аппаратуре, тем самым включает ее"],["SEND","/do Аппаратура включена и работает исправно."],["SEND","/me проверяет на исправность аппаратуру и микрофон"],["SEND","/me берет наушники со столика и надевает их на свою голову"],["SEND","/todo Раз, раз, раз*стуча по микрофону."],["SEND","/do Микрофон исправен и готов к работе."],["SEND","/d [{smi_tag}] - [СМИ]: Занимаю новостную волну."],["SEND","/news •°•°•°•°• Музыкальная заставка радиостанции {smi_tag} •°•°•°•°•"],["SEND","/news Добрый день, дорогие радиослушатели!"],["SEND","/news У микрофона {myrank} - {mynickrus}."],["SEND","/news Сейчас самое время узнать, какая погода ждёт нас днём."],["SEND","/news Температура воздуха в данный момент составляет +22°C, солнечно, но возможна переменная облачность."],["SEND","/news Ветер южный, слабый, около 5 м/с, комфортные условия для прогулок."],["SEND","/news Осадков не ожидается, но к вечеру возможны лёгкие порывы ветра."],["SEND","/news Если планировали провести день на свежем воздухе — отличная возможность!"],["SEND","/news На этом наш дневной прогноз завершается."],["SEND","/news С вами был {myrank} - {mynickrus}. До скорых встреч!"],["SEND","/news •°•°•°•°• Музыкальная заставка радиостанции {smi_tag} •°•°•°•°•"],["SEND","/d [{smi_tag}] - [СМИ]: Освобождаю новостную волну!"],["SEND","/me нажимает на необходимые клавиши и выходит из эфира, после чего отключает микрофон"],["SEND","/do Эфир окончен и микрофон отключен."],["SEND","/me снимает с головы наушники и кладет их на место"]],"desc":"Прогноз погоды (дневной)","send_end_mes":true,"delay":6.0,"arg":[],"cmd":"live_weather2","key":["",{}],"var":[{"name":"smi_tag","value":"СМИ ЛС"}]}]=], --> Прогноз погоды (дневной)
+    [10] = [=[{"folder":4,"UID":71000010,"id_element":10,"rank":1,"act":[["SEND","/me нажимает на необходимые кнопки в аппаратуре, тем самым включает ее"],["SEND","/do Аппаратура включена и работает исправно."],["SEND","/me проверяет на исправность аппаратуру и микрофон"],["SEND","/me берет наушники со столика и надевает их на свою голову"],["SEND","/todo Раз, раз, раз*стуча по микрофону."],["SEND","/do Микрофон исправен и готов к работе."],["SEND","/d [{smi_tag}] - [СМИ]: Занимаю новостную волну."],["SEND","/news •°•°•°•°• Музыкальная заставка радиостанции {smi_tag} •°•°•°•°•"],["SEND","/news Добрый вечер, дорогие радиослушатели!"],["SEND","/news У микрофона {myrank} - {mynickrus}."],["SEND","/news И в нашем вечернем эфире речь пойдёт о прогнозе погоды."],["SEND","/news Сейчас я вам зачитаю, что говорят нам наши синоптики..."],["SEND","/news В 21:52 предполагается песчаная буря, которая продлится всего несколько минут."],["SEND","/news В связи с этим просим вас остаться дома и плотно закрыть окна и двери."],["SEND","/news Также в районе Паломино Крит замечено торнадо."],["SEND","/news Призываем Вас избегать поездок в этот район Штата."],["SEND","/news И уже в 22:10 нас ожидает спокойная, ночная погода."],["SEND","/news Но не стоит так сильно радоваться, ближе к ночи чередование спокойной погоды и песчаной бури"],["SEND","/news продолжится."],["SEND","/news С чем это связано - неизвестно! Но мы попытаемся уведомить Вас об изменениях как можно скорее."],["SEND","/news А на этом наш эфир подходит к концу."],["SEND","/news С вами был {myrank} - {mynickrus}."],["SEND","/news •°•°•°•°• Музыкальная заставка радиостанции {smi_tag} •°•°•°•°•"],["SEND","/d [{smi_tag}] - [СМИ]: Освобождаю новостную волну!"],["SEND","/me нажимает на необходимые клавиши и выходит из эфира, после чего отключает микрофон"],["SEND","/do Эфир окончен и микрофон отключен."],["SEND","/me снимает с головы наушники и кладет их на место"]],"desc":"Прогноз погоды (вечерний торнадо)","send_end_mes":true,"delay":6.0,"arg":[],"cmd":"live_weather3","key":["",{}],"var":[{"name":"smi_tag","value":"СМИ ЛС"}]}]=], --> Прогноз погоды (вечерний торнадо)
+    [11] = [=[{"folder":4,"UID":71000011,"id_element":11,"rank":1,"act":[["SEND","/me нажимает на необходимые кнопки в аппаратуре, тем самым включает ее"],["SEND","/do Аппаратура включена и работает исправно."],["SEND","/me проверяет на исправность аппаратуру и микрофон"],["SEND","/me берет наушники со столика и надевает их на свою голову"],["SEND","/todo Раз, раз, раз*стуча по микрофону."],["SEND","/do Микрофон исправен и готов к работе."],["SEND","/d [{smi_tag}] - [СМИ]: Занимаю эфирную волну."],["SEND","/news •°•°•°•°• Музыкальная заставка радиостанции {smi_tag} •°•°•°•°•"],["SEND","/news [Интервью]: Здравствуйте, уважаемые радиослушатели!"],["SEND","/news [Интервью]: У микрофона - {mynickrus}!"],["SEND","/news [Интервью]: Сегодня у нас в гостях особый гость на интервью..."],["SEND","/news [Интервью]: Возможно многие из вас даже знают его, и так, наш гость это ..."]],"desc":"Интервью (начало)","send_end_mes":true,"delay":6.0,"arg":[],"cmd":"live_int1","key":["",{}],"var":[{"name":"smi_tag","value":"СМИ ЛС"}]}]=], --> Интервью (начало)
+    [12] = [=[{"folder":4,"UID":71000012,"id_element":12,"rank":1,"act":[["SEND","/news [Интервью]: И наш эфир к сожалению подходит к концу."],["SEND","/news [Префикс]: С вами был Я - {mynickrus}."],["SEND","/news [Интервью]: До свидания, штат! Не переключайтесь!"],["SEND","/news •°•°•°•°• Музыкальная заставка радиостанции {smi_tag} •°•°•°•°•"],["SEND","/d [{smi_tag}] - [СМИ]: Освобождаю эфирную волну!"],["SEND","/me нажимает на необходимые клавиши и выходит из эфира, после чего отключает микрофон"],["SEND","/do Эфир окончен и микрофон отключен."],["SEND","/me снимает с головы наушники и кладет их на место"]],"desc":"Интервью (конец)","send_end_mes":true,"delay":6.0,"arg":[],"cmd":"live_int2","key":["",{}],"var":[{"name":"smi_tag","value":"СМИ ЛС"}]}]=], --> Интервью (конец)
+}
+SMI.vehicles = {"AT-400","Admiral","Alpha","Ambulance","Andromada","BF Injection","BF-400","BMX","Baggage","Bandito","Banshee","Barracks","Beagle","Benson","Berkley's","Bike","Blade","Blista","Bloodring","Bobcat","Boxville","Bravura","Broadway","Buccaneer","Buffalo","Bullet","Burrito","Bus","Cabbie","Caddy","Cadrona","Camper","Cargobob","Cement","Cheetah","Clover","Club","Coach","Coastguard","Combine","Comet","Cropdust","DFT-30","Dinghy","Dodo","Dozer","Dumper","Duneride","Elegant","Elegy","Emperor","Enforcer","Esperanto","Euros","FBI Rancher","FBI Truck","FCR-900","Faggio","Farm","Feltzer","Firetruck","Flash","Flatbed","Forklift","Fortune","Freeway","Freight","Glendale","Greenwood","HPV1000","Hermes","Hotdog","Hotknife","Hotring","Hunter","Huntley","Hustler","Hydra","Infernus","Intruder","Jester","Jetmax","Journey","Kart","Landstalker","Launch","Leviathan","Linerunner","Luggage","Majestic","Manana","Marquis","Maverick","Merit","Mesa","Monster","Moonbeam","Mountain","Mower","Mr Whoopee","Mule","NRG-500","Nebula","Nevada","News","Newsvan","Oceanic","PCJ-600","Packer","Patriot","Pereniel","Phoenix","Picador","Pizzaboy","Police LS","Police LV","Police Maverick","Police Rancher","Police SF","Pony","Predator","Premier","Previon","Primo","Quad","RC Bandit","RC Baron","RC Cam","RC Goblin","RC Raider","RC Tiger","Raindance","Rancher","Reefer","Regina","Remington","Rhino","RoadTrain","Romero","Rumpo","Rustler","S.W.A.T.","Sabre","Sadler","Sanchez","Sandking","Savanna","Seasparrow","Securicar","Sentinel","Shamal","Skimmer","Slamvan","Solair","Sparrow","Speeder","Squalo","Stafford","Stair","Stallion","Stratum","Streak","Stretch","Stunt","Sultan","Sunrise","Super GT","Sweeper","Tahoma","Tampa","Tanker","Taxi","Tornado","Tow","Tractor","Trailer","Tram","Trashmaster","Tropic","Tug","Turismo","Uranus","Utility","Vincent","Virgo","Voodoo","Vortex","Walton","Washington","Wayfarer","Willard","Windsor","Yankee","Yosemite","ZR-350"}
+--> [SH-SMI-End]
+--> [SH-SMI]
+SMI.state = SMI.new({history_limit = 100})
+SMI.ui = {source_cursor = 0, source_start = 0, source_end = 0, tab = 1, search = ''}
+windows.smi = imgui.new.bool(false)
+function SMI.enabled()
+    return setting and tonumber(setting.org) and setting.org >= 16 and setting.org <= 18
+end
+function SMI.persist()
+    local ok, data = pcall(encodeJson, {history = SMI.state.history, version = 1})
+    if ok then
+        local saved, err = write_file(dir .. '/State Helper/smi-history.json', data)
+        if not saved then print('[SH-SMI] history save failed: ' .. tostring(err)) end
+    end
+end
+function SMI.init()
+    for i=#SMI.panels[2].items,21,-1 do table.remove(SMI.panels[2].items,i)end
+    local f = io.open(dir .. '/State Helper/smi-history.json', 'rb')
+    if f then
+        local raw = f:read(1024 * 1024 + 1); f:close()
+        if raw and #raw <= 1024 * 1024 then
+            local ok, data = pcall(decodeJson, raw)
+            if ok and type(data) == 'table' and type(data.history) == 'table' then
+                SMI.history_load(SMI.state, encodeJson(data.history), decodeJson)
+            end
+        end
+    end
+    if SMI.enabled() and not setting.first_start then SMI.install_commands(false) end
+end
+function SMI.install_commands(register)
+    if sh_audit.command_storage_unavailable then return end
+    SMI.refresh_defaults()
+    local names, ids, changed = {}, {}, false
+    for _, c in ipairs(cmd[1]) do names[c.cmd:lower()] = true; ids[c.UID] = true end
+    for _, c in ipairs(cmd_defoult.smi) do
+        if not names[c.cmd:lower()] then
+            local copy = deep_copy(c)
+            while ids[copy.UID] do copy.UID = math.random(20, 95000000) end
+            ids[copy.UID], names[copy.cmd:lower()], changed = true, true, true
+            if not cmd[2][copy.folder] then copy.folder = 1 end
+            cmd[1][#cmd[1] + 1] = copy
+            if register then
+                local name, uid = copy.cmd, copy.UID
+                sampRegisterChatCommand(name, function(arg) cmd_start(arg, tostring(uid) .. name) end)
+            end
+        end
+    end
+    if changed then save_cmd() end
+end
+function SMI.refresh_defaults()
+    if not cmd_defoult then return end
+    cmd_defoult.smi = {}
+    for _, raw in ipairs(SMI.cmd_defoult_json_for_smi) do
+        local ok, c = pcall(decodeJson, raw)
+        if ok and type(c) == 'table' then
+            c = SMI.to_utf8(c)
+            for _, v in ipairs(c.var or {}) do
+                if v.name == 'smi_tag' then v.value = u8(({[16]='СМИ ЛС',[17]='СМИ ЛВ',[18]='СМИ СФ'})[setting.org] or 'СМИ ЛС') end
+            end
+            cmd_defoult.smi[#cmd_defoult.smi + 1] = c
+        end
+    end
+    -- Keep organization tags correct after switching between radio stations.
+    for _, c in ipairs(cmd[1] or {}) do
+        for _, v in ipairs(c.var or {}) do
+            if v.name == 'smi_tag' and SMI.enabled() then v.value = u8(({[16]='СМИ ЛС',[17]='СМИ ЛВ',[18]='СМИ СФ'})[setting.org]) end
+        end
+    end
+end
+function SMI.to_utf8(value)
+    if type(value)=='string' then return u8(value) end
+    if type(value)=='table' then
+        local result={}
+        for key,item in pairs(value) do result[key]=SMI.to_utf8(item) end
+        return result
+    end
+    return value
+end
+function SMI.dialog(id, style, title, text)
+    if not SMI.enabled() then return end
+    local ad = SMI.parse_dialog(id, u8(title), u8(text), function(nick)
+        for pid = 0, 1003 do if sampIsPlayerConnected(pid) and sampGetPlayerNickname(pid) == nick then return pid end end
+    end)
+    if not ad then return end
+    SMI.open(SMI.state, ad)
+    SMI.ui.source_cursor, SMI.ui.source_start, SMI.ui.source_end = 0, 0, 0
+    SMI.ui.history, SMI.ui.pending = false, nil
+    SMI.ui.focus = true
+    windows.smi[0] = true
+    return false
+end
+function SMI.finish(action)
+    if not SMI.state.active then return end
+    if action ~= 'skip' and #u8:decode(SMI.state.text) > 144 then SMI.ui.error = u8'Текст длиннее 144 символов.'; return end
+    local response, err = SMI.decide(SMI.state, action)
+    if not response then SMI.ui.error = err; return end
+    if response.defer then sampSendChat(response.command)
+    else sampSendDialogResponse(response.dialog_id, response.button, response.listitem, u8:decode(response.text or '')) end
+    windows.smi[0], SMI.ui.error = false, nil
+    SMI.persist()
+    if response.skip then
+        SMI.skip_pending = os.clock() + 5
+        SMI.skip_org, SMI.skip_server = setting.org, table.concat({sampGetCurrentServerAddress()}, ':')
+    end
+end
+function SMI.send(text, command, delay)
+    if not SMI.enabled() then return sh_license.send(text) end
+    local owned = false
+    for _, c in ipairs(cmd_defoult.smi or {}) do if c.cmd == command then owned = true; break end end
+    if not owned or #text <= 144 then return sh_license.send(text) end
+    if not text:find('^/news%s') then
+        sampAddChatMessage('[SH-SMI] Сообщение длиннее 144 символов. Сократите текст или значения макросов.', -1)
+        return
+    end
+    local rest = text:gsub('^/news%s+', '')
+    local first = true
+    while #rest > 0 do
+        local take = math.min(#rest, 138)
+        if #rest > take then
+            local word = rest:sub(1,take):match('^.*()%s')
+            if word and word > 1 then take=word-1 end
+        end
+        if not first then wait(math.max(1000, delay or 6000)) end
+        sh_license.send('/news ' .. rest:sub(1,take))
+        rest=rest:sub(take+1):gsub('^%s+',''); first=false
+    end
+end
+function SMI.insert_ui(text)
+    if not SMI.state.active then return end
+    SMI.ui.pending = {text = text, start = math.min(SMI.state.selection_start, SMI.state.selection_end), finish = math.max(SMI.state.selection_start, SMI.state.selection_end)}
+    SMI.ui.focus = true
+end
+function SMI.replace_ui(text)
+    SMI.ui.pending={text=text,start=0,finish=#SMI.state.text}
+    SMI.ui.focus=true
+end
+SMI.edit_callback = ffi.cast('int (*)(ImGuiInputTextCallbackData*)', function(data)
+    if SMI.ui.pending then
+        local p = SMI.ui.pending
+        local start, finish = math.min(p.start, data.BufTextLen), math.min(p.finish, data.BufTextLen)
+        if #p.text + data.BufTextLen - (finish - start) < data.BufSize then
+            data:DeleteChars(start, finish - start)
+            data:InsertChars(start, p.text)
+            data.CursorPos = start + #p.text
+            data.SelectionStart, data.SelectionEnd = data.CursorPos, data.CursorPos
+        end
+        SMI.ui.pending = nil
+    end
+    SMI.state.text = ffi.string(data.Buf, data.BufTextLen)
+    SMI.select(SMI.state, data.CursorPos, data.SelectionStart, data.SelectionEnd)
+    return 0
+end)
+SMI.source_callback = ffi.cast('int (*)(ImGuiInputTextCallbackData*)', function(data)
+    SMI.ui.source_cursor, SMI.ui.source_start, SMI.ui.source_end = data.CursorPos, data.SelectionStart, data.SelectionEnd
+    return 0
+end)
+function SMI.tip(text)
+    if not text or text=='' or not imgui.IsItemHovered()then return end
+    imgui.PushFont(bold_font[1])
+    local width=math.max(1,math.min(imgui.CalcTextSize(text).x,410,sx-40))
+    imgui.SetNextWindowSizeConstraints(imgui.ImVec2(0,0),imgui.ImVec2(width+28,sy-20))
+    imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding,imgui.ImVec2(12,5))
+    imgui.BeginTooltip()
+    imgui.PushTextWrapPos(12+width+1)
+    imgui.TextUnformatted(text)
+    imgui.PopTextWrapPos()
+    imgui.EndTooltip()
+    imgui.PopStyleVar()
+    imgui.PopFont()
+end
+function SMI.button(text,x,y,w,tooltip)
+    imgui.SetCursorPos(imgui.ImVec2(x,y))
+    local first=imgui.GetCursorScreenPos()
+    local pressed=gui.Button(text,{x,y},{w,27})
+    local color=(imgui.IsItemHovered()or imgui.IsItemActive())and cl.def or sh_ui.ui.mix(cl.line,cl.def,0.35)
+    imgui.GetWindowDrawList():AddRect(first,imgui.ImVec2(first.x+w,first.y+27),imgui.GetColorU32Vec4(color),5,15,1)
+    SMI.tip(tooltip)
+    return pressed
+end
+function SMI.flowbutton(label,id,x,y,width,tooltip)
+    local display=label
+    while #display>0 and imgui.CalcTextSize(display).x>width-12 do display=display:sub(1,SMI.boundary(display,#display-1)) end
+    return SMI.button(display..'##'..id,x,y,width,tooltip or (display~=label and label or nil))
+end
+function SMI.render(_,state)
+    local ui=SMI.ui
+    gui.DrawBox({8,8},{844,382},cl.tab,cl.line,7,15)
+    imgui.PushFont(bold_font[1]);local heading=imgui.CalcTextSize(u8'Редактор объявлений');imgui.PopFont()
+    gui.Text((860-heading.x)/2,15,'Редактор объявлений',bold_font[1])
+    gui.DrawLine({16,41},{844,41},cl.line)
+    if not state.active then gui.Text(22,59,'Откройте список объявлений командой /newsredak.',font[3]);return end
+    gui.Text(22,51,'Объявление подал игрок: '..tostring(state.ad.nick)..'['..tostring(state.ad.id or '?')..']',font[3])
+    gui.Text(22,82,'Текст:',font[3])
+    gui.InputText({75,83},640,state.ad.text,'smi-source',4096,nil,'',bit.bor(imgui.InputTextFlags.ReadOnly,imgui.InputTextFlags.CallbackAlways),SMI.source_callback)
+    if SMI.button(u8'Всё',735,74,45,u8'Вставить всё объявление в позицию курсора')then SMI.insert_ui(state.ad.text)end
+    if SMI.button(u8'Часть',788,74,51,u8'Вставить выделенный фрагмент исходного текста')then
+        local a,b=math.min(ui.source_start,ui.source_end),math.max(ui.source_start,ui.source_end)
+        if a<b then SMI.insert_ui(state.ad.text:sub(a+1,b))end
+    end
+    if ui.focus then imgui.SetKeyboardFocusHere();ui.focus=false end
+    local value,enter=gui.InputText({23,122},668,state.text,'smi-edit',4096,u8'Отредактируйте объявление либо введите причину для отклонения','',imgui.InputTextFlags.CallbackAlways,SMI.edit_callback)
+    state.text=value
+    if SMI.button(fa.DELETE_LEFT or '<',710,113,36,u8'Удалить выделение или символ перед курсором')then
+        local a,b=math.min(state.selection_start,state.selection_end),math.max(state.selection_start,state.selection_end)
+        if a==b and a>0 then a=SMI.boundary(state.text,a-1)end
+        ui.pending={text='',start=a,finish=b};ui.focus=true
+    end
+    if SMI.button(fa.TRASH or fa.TRASH_CAN or 'X',755,113,36,u8'Очистить поле')then SMI.replace_ui('')end
+    if SMI.button(fa.CLOCK_ROTATE_LEFT or fa.CLOCK or u8'И',800,113,36,u8'История объявлений')then ui.history=not ui.history;ui.category=nil end
+    gui.DrawLine({16,149},{844,149},cl.line)
+    if ui.history or ui.category then
+        imgui.SetCursorPos(imgui.ImVec2(17,158));imgui.BeginChild('SH-SMI-detail',imgui.ImVec2(826,184),false)
+        if SMI.button(u8'Назад',6,3,85)then ui.history=false;ui.category=nil end
+        local history=ui.history
+        ui.search=gui.InputText({108,11},505,ui.search or '','smi-search',256,u8'Поиск')
+        if history then
+            if SMI.button(u8'Сохранить',630,3,89)and state.history[ui.history_index or 0]and state.text:find('%S')then state.history[ui.history_index].my_text=state.text;SMI.persist()end
+            if SMI.button(u8'Удалить',729,3,85)and state.history[ui.history_index or 0]then table.remove(state.history,ui.history_index);ui.history_index=nil;SMI.persist()end
+        end
+        imgui.SetCursorPos(imgui.ImVec2(8,42))
+        local list=history and state.history or(ui.category=='vehicles'and SMI.vehicles or SMI[ui.category]or(SMI.categories and SMI.categories[ui.category])or{})
+        local search=to_lowercase(u8:decode(ui.search or ''))
+        for i,item in ipairs(list)do
+            local text=type(item)=='string'and item or item.my_text or item.text or item.label or item.name or item[1]
+            if text and(search==''or to_lowercase(u8:decode(text)):find(search,1,true))then
+                if imgui.Selectable(text..'##smi-row'..i,history and ui.history_index==i or false)then
+                    if history then SMI.replace_ui(text);ui.history_index=i else SMI.insert_ui(text)end
+                end
+                if history then SMI.tip(item.text)end
+            end
+        end
+        imgui.EndChild()
+    else
+        local xs={17,165,385,493,611,753}
+        local widths={140,212,100,110,134,82}
+        local cats={'housing','locations','vehicles','businesses','recruitment'}
+        for index,panel in ipairs(SMI.panels)do
+            local x,w=xs[index],widths[index]
+            gui.DrawBox({x,158},{w,184},cl.bg,cl.line,6,15)
+            imgui.SetCursorPos(imgui.ImVec2(x+5,163));imgui.BeginChild('SH-SMI-column'..index,imgui.ImVec2(w-10,174),false,imgui.WindowFlags.NoScrollbar)
+            local columns=index==2 and 4 or index==5 and 3 or 1
+            local bw=(w-14-(columns-1)*4)/columns
+            for i,item in ipairs(panel.items)do
+                local bx=2+((i-1)%columns)*(bw+4);local by=3+math.floor((i-1)/columns)*34
+
+                if index==5 and i==13 then bx=2;bw=w-14 end
+                if SMI.flowbutton(item.text,'smi-panel'..index..'-'..i,bx,by,bw,item.tooltip)then
+                    if index==3 then ui.category=cats[i];ui.search=''else SMI.insert_ui(item.text..((index==1 or index==2 or index==4)and' 'or''))end
+                end
+            end
+            imgui.SetCursorPos(imgui.ImVec2(1,math.ceil(#panel.items/columns)*34+5));imgui.Dummy(imgui.ImVec2(1,1))
+            imgui.EndChild()
+        end
+    end
+    if ui.error then gui.Text(20,345,u8:decode(tostring(ui.error)),font[2])end
+    if SMI.button(u8'Опубликовать [Enter]',17,356,266)or enter then SMI.finish('publish')end
+    if SMI.button(u8'Отклонить',292,356,266)then SMI.finish('reject')end
+    if SMI.button(u8'Пропустить',567,356,268)then SMI.finish('skip')end
+end
+
+win.smi=imgui.OnFrame(function()
+    if not SMI.enabled() then
+        if SMI.state.active then SMI.state.active=false end
+        SMI.skip_pending, SMI.state.skip_dialog = nil, false
+        windows.smi[0]=false
+    end
+    return windows.smi[0]
+end,function(self)
+    imgui.SetNextWindowSize(imgui.ImVec2(math.min(860,sx-20),math.min(400,sy-20)),imgui.Cond.Always)
+    imgui.SetNextWindowPos(imgui.ImVec2(sx/2,sy/2),imgui.Cond.FirstUseEver,imgui.ImVec2(.5,.5))
+    imgui.Begin('SH-SMI',nil,imgui.WindowFlags.NoTitleBar+imgui.WindowFlags.NoResize+imgui.WindowFlags.NoSavedSettings+imgui.WindowFlags.HorizontalScrollbar)
+    imgui.PushFont(font[3])
+    SMI.draw({state=SMI.state,render=SMI.render})
+    imgui.SetCursorPos(imgui.ImVec2(850,390));imgui.Dummy(imgui.ImVec2(1,1))
+    imgui.PopFont()
+    imgui.End()
+end)
+--> [SH-SMI-End]
+
+win.payday=imgui.OnFrame(
+    function()return setting and setting.payday and (sh_timers.payday_moving or sh_timers.payday_state())
+        and sh_reminders.visible()end,
+    function(self)
+        self.HideCursor=true
+        local caption=string.char(196,238,32)..'PayDay'
+        local title=u8(caption)
+        local title_font=sh_timers.payday_font or bold_font[1]
+        local title_size=title_font:CalcTextSizeA(22,1000000,0,title)
+        local w,h=math.min(math.ceil(title_size.x)+106,sx-12),56
+        local c=setting.payday;local pos=c.pos or {x=sx/2,y=sy-75}
+        local x=tonumber(pos.x)or sx/2;local y=tonumber(pos.y)or sy-75
+        x=math.max(w/2+6,math.min(sx-w/2-6,x));y=math.max(h/2+6,math.min(sy-h/2-6,y))
+        imgui.SetNextWindowPos(imgui.ImVec2(x,y),imgui.Cond.Always,imgui.ImVec2(.5,.5))
+        imgui.SetNextWindowSize(imgui.ImVec2(w,h));imgui.SetNextWindowBgAlpha(0)
+        local f=imgui.WindowFlags
+        imgui.Begin('SHPaydayCountdown',nil,f.NoTitleBar+f.NoResize+f.NoMove+f.NoSavedSettings+f.NoScrollbar+f.NoScrollWithMouse+f.NoFocusOnAppearing+f.NoBringToFrontOnFocus+(f.NoMouseInputs or 0))
+        local left=sh_timers.payday_state() or (c.minutes or 5)*60
+        local dl,o=imgui.GetWindowDrawList(),imgui.GetWindowPos()
+        local bg=cl.tab
+        local accent=cl.def
+        dl:AddRectFilled(imgui.ImVec2(o.x+1,o.y+1),imgui.ImVec2(o.x+w-1,o.y+h-1),imgui.GetColorU32Vec4(bg),7,15)
+        dl:AddRect(imgui.ImVec2(o.x+1,o.y+1),imgui.ImVec2(o.x+w-1,o.y+h-1),imgui.GetColorU32Vec4(cl.line),7,15,1)
+        local cell_w=82
+        local cell_x=o.x+w-cell_w-10
+        local title_x=math.floor(o.x+8+0.5)
+        local title_y=math.floor(o.y+(h-title_size.y)/2+0.5)
+        dl:AddTextFontPtr(title_font,22,imgui.ImVec2(title_x,title_y),imgui.GetColorU32Vec4(cl.text),title)
+        local fill=sh_ui.ui.mix(bg,accent,0.12)
+        dl:AddRectFilled(imgui.ImVec2(cell_x,o.y+9),imgui.ImVec2(o.x+w-10,o.y+h-9),imgui.GetColorU32Vec4(fill),5,15)
+        local text=sh_timers.format_remaining(left)
+        local px=22
+        local slot=bold_font[1]:CalcTextSizeA(px,1000000,0,'8').x
+        local first_x=cell_x+(cell_w-slot*#text)/2
+        for i=1,#text do
+            local char=text:sub(i,i)
+            local size=bold_font[1]:CalcTextSizeA(px,1000000,0,char)
+            dl:AddTextFontPtr(bold_font[1],px,imgui.ImVec2(first_x+(i-1)*slot+(slot-size.x)/2,o.y+(h-size.y)/2),imgui.GetColorU32Vec4(accent),char)
+        end
+        imgui.End()
+    end
+)
+--> [SH-PayDay-End]
+
+win.voice_status=imgui.OnFrame(
+    function()
+        return setting and setting.voice and setting.voice.enabled and
+            (sh_voice.pending~=nil or sh_voice.state=='listening' or sh_voice.state=='loading' or sh_voice.state=='recognizing')
+            and sampIsLocalPlayerSpawned() and not scene_active and not isPauseMenuActive()
+    end,
+    function(self)
+        self.HideCursor=true
+        local w,h=math.min(360,sx-16),56
+        imgui.SetNextWindowPos(imgui.ImVec2((sx-w)/2,sy-h-28),imgui.Cond.Always)
+        imgui.SetNextWindowSize(imgui.ImVec2(w,h),imgui.Cond.Always)
+        local flags=imgui.WindowFlags.NoTitleBar+imgui.WindowFlags.NoResize+imgui.WindowFlags.NoMove
+            +imgui.WindowFlags.NoSavedSettings+imgui.WindowFlags.NoScrollbar+imgui.WindowFlags.NoScrollWithMouse
+            +imgui.WindowFlags.NoFocusOnAppearing+imgui.WindowFlags.NoBringToFrontOnFocus+(imgui.WindowFlags.NoMouseInputs or 0)
+        imgui.Begin('SHVoiceStatus',nil,flags)
+        gui.DrawBox({0,0},{w,h},cl.tab,cl.line,7,15)
+        sh_voice.draw_indicator(imgui.GetWindowDrawList(),imgui.GetWindowPos(),1,w,h,1)
+        imgui.End()
+    end
+)
+
+
 sh_settings_search = {
 	buffer = ffi.new('char[160]'),
 	progress = 0,
@@ -8490,7 +12206,7 @@ sh_settings_search = {
 		[15] = 'Шпаргалки',
 		[16] = 'Департамент',
 		[17] = 'Собеседование',
-		[18] = 'Напоминания',
+		[18] = 'Таймеры',
 		[19] = 'Статистика',
 		[20] = 'Музыка',
 		[21] = 'РП зона',
@@ -8498,10 +12214,27 @@ sh_settings_search = {
 		[23] = 'Доп. функции',
 		[24] = 'Браузер',
 		[25] = 'Умный строй',
+        [26] = 'Голосовое управление',
 	},
 	entries = {
+        {26, 'Наборы команд', 'голос категории включить все грамматика бюджет'},
+        {26, 'Бюджет грамматики', 'голос число фраз 800 1500'},
+        {26, 'Действие', 'голос параметры подтверждение'},
+        {26, 'Фразы распознавания', 'голос шаблоны минуты время громкость'},
+        {26,'Название','голосовая команда редактор'},
+        {26,'Действие','голос музыка громкость'},
+        {26,'Фразы распознавания','голос словарь'},
+        {26,'Сказать вариант','голос распознавание фразы'},
+        {26,'Голосовое управление','голос микрофон vosk push to talk'},
+        {26,'Клавиша push-to-talk','голос z'},
+        {26,'Чувствительность: порог уверенности','голос распознавание'},
+        {26,'Выгружать модель через (0 = не выгружать)','голос память'},
+        {26,'Голосовые команды','фразы музыка голос'},
+        {9, 'Напоминать перед PayDay', 'payday зарплата пейдей таймер'},
+        {18, 'Время предупреждения', 'payday минуты зарплата'},
 		{1, 'Никнейм на русском', ''},
 		{1, 'Пол персонажа', ''},
+        {1, 'Сервер для функций хелпера', 'сервер выбор автоматически arizona uk ak ten codes'},
 		{1, 'Организация', ''},
 		{1, 'Должность', ''},
 		{2, 'Скрыть сообщения чата (общий фильтр)', 'фильтр чат'},
@@ -8554,6 +12287,12 @@ sh_settings_search = {
 		{16, 'Настройки мини-департамента', ''},
 		{17, 'Передавать в аргумент команды id игрока', ''},
 		{19, 'Отображать статистику онлайна на экране', ''},
+        {19, 'Норма онлайна', 'цель часы день неделя'},
+        {19, 'Норма в часах', 'полчаса цель', function() return setting.stat_norm.enabled end},
+        {19, 'Период:', 'норма день неделя', function() return setting.stat_norm.enabled end},
+        {19, 'Считать АФК', 'норма afk', function() return setting.stat_norm.enabled end},
+        {19, 'Уведомлять о выполнении', 'норма цель', function() return setting.stat_norm.enabled end},
+        {19, 'Показывать норму онлайна', 'hud цель', function() return setting.stat_on_screen.func end},
 		{5, 'Отображать id игроков', '', function() return setting.mb.func end},
 		{5, 'Отображать ранг игроков', '', function() return setting.mb.func end},
 		{5, 'Отображать время АФК', '', function() return setting.mb.func end},
@@ -8744,10 +12483,13 @@ function sh_settings_search.draw_header()
 	local step = math.max(0, imgui.GetIO().DeltaTime) * 9
 	state.progress = state.open and math.min(1, state.progress + step) or math.max(0, state.progress - step)
 	if state.open or state.progress > 0 then
-		local width = 34 + 726 * state.progress
-		local left = 802 - width
+		local total = 38 + 442 * state.progress
+		local start = 764 + (184 - 764) * state.progress
+		local width = total - 4
+		local left = start + 4
 		local top, height = 8, 26
-		gui.DrawBox({left - 4, top}, {width + 4, height}, cl.bg, cl.line, 6, 15)
+		gui.Draw({left - 4, top}, {width + 4, height}, cl.bg, 6, 15)
+		gui.DrawEmp({left - 4, top}, {width + 4, height}, state.open and cl.def or cl.line, 6, 15, 1.5)
 		if state.open then
 			imgui.PushFont(font[3])
 			imgui.SetCursorPos(imgui.ImVec2(left + 22, top))
@@ -8843,6 +12585,7 @@ function hall.settings()
 		num_pos_plus_tab_set = num_pos_plus_tab_set + num_return_tab_set
 		imgui.SetCursorPos(imgui.ImVec2(0, 66 + ((num_pos_plus_tab_set - 1) * 32)))
 		if imgui.InvisibleButton(u8'##Кнопка перехода во вкладку ' .. num_return_tab_set, imgui.ImVec2(220, 29)) then
+			if tab_settings == 26 and num_return_tab_set ~= 26 and not sh_voice.leave_editor(num_return_tab_set) then return end
 			if tab_settings == 25 and num_return_tab_set ~= 25 then stroi.leave_editor() end
 			tab_settings = num_return_tab_set
 			sh_settings_search.target = nil
@@ -8878,7 +12621,7 @@ function hall.settings()
 		
 		imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(0.95, 0.95, 0.95, 1.00))
 		imgui.PushFont(fa_font[2])
-		if num_return_tab_set == 25 then
+		if num_return_tab_set == 25 or num_return_tab_set == 26 then
 			local size = imgui.CalcTextSize(icon_tab_set)
 			imgui.SetCursorPos(imgui.ImVec2(14 + (21 + sdvig_draw - size.x) * 0.5,
 				70 + ((num_pos_plus_tab_set - 1) * 32) + (20 - size.y) * 0.5))
@@ -8921,7 +12664,7 @@ function hall.settings()
 	end
 	
 	imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(0.50, 0.50, 0.50, 0.50))
-	gui.Text(57, 33, all_org[setting.org], font[2])
+	gui.Text(57, 33, all_org[setting.org] or ({[16]='Радиостанция Лос-Сантос',[17]='Радиостанция Лас-Вентурас',[18]='Радиостанция Сан-Фиерро'})[setting.org] or '', font[2])
 	imgui.PopStyleColor(1)
 	imgui.PushFont(fa_font[4])
 	imgui.SetCursorPos(imgui.ImVec2(22, 23))
@@ -8955,6 +12698,8 @@ function hall.settings()
 	new_tab_setting(imgui.ImVec4(1.00, 0.18, 0.33, 1.00), fa.COMMENT_DOTS, 'Акцент', 8, 0.5 + pos_tab_pl)
 	new_tab_setting(imgui.ImVec4(0.56, 0.56, 0.58, 1.00), fa.TOGGLE_ON, 'Другие функции', 9, 0.5 + pos_tab_pl, {-1, 0})
 	
+	new_tab_setting(imgui.ImVec4(1,69/255,59/255,1), fa.MICROPHONE or fa.MUSIC, 'Голосовое управление', 26, (11 - 26) + pos_tab_pl)
+	pos_tab_pl = pos_tab_pl + 1
 	new_tab_setting(imgui.ImVec4(0.56, 0.56, 0.58, 1.00), fa.COMPACT_DISC, 'Оформление', 10, 1 + pos_tab_pl)
 	new_tab_setting(imgui.ImVec4(0.56, 0.56, 0.58, 1.00), fa.SLIDERS, 'Параметры скрипта', 11, 1 + pos_tab_pl)
 	new_tab_setting(imgui.ImVec4(0.70, 0.30, 1.00, 1.00), fa.DOWNLOAD, 'Обновление', 12, 1 + pos_tab_pl)
@@ -8964,7 +12709,7 @@ function hall.settings()
 	new_tab_setting(imgui.ImVec4(0.56, 0.56, 0.58, 1.00), fa.BOOK, 'Шпаргалки', 15, 1.5 + pos_tab_pl, {1, 0})
 	new_tab_setting(imgui.ImVec4(0.56, 0.56, 0.58, 1.00), fa.SIGNAL, 'Департамент', 16, 1.5 + pos_tab_pl)
 	new_tab_setting(imgui.ImVec4(0.56, 0.56, 0.58, 1.00), fa.USER_PLUS, 'Собеседование', 17, 1.5 + pos_tab_pl)
-	new_tab_setting(imgui.ImVec4(0.56, 0.56, 0.58, 1.00), fa.BELL, 'Напоминания', 18, 1.5 + pos_tab_pl, {1, 0})
+	new_tab_setting(imgui.ImVec4(0.56, 0.56, 0.58, 1.00), fa.CLOCK, 'Таймеры', 18, 1.5 + pos_tab_pl, {1, 0})
 	new_tab_setting(imgui.ImVec4(0.56, 0.56, 0.58, 1.00), fa.CHART_SIMPLE, 'Статистика', 19, 1.5 + pos_tab_pl, {1, 0})
 	new_tab_setting(imgui.ImVec4(0.56, 0.56, 0.58, 1.00), fa.MUSIC, 'Музыка', 20, 1.5 + pos_tab_pl)
 	new_tab_setting(imgui.ImVec4(0.56, 0.56, 0.58, 1.00), fa.OBJECT_UNGROUP, 'РП зона', 21, 1.5 + pos_tab_pl, {-1, 0})
@@ -8984,7 +12729,9 @@ function hall.settings()
 	imgui.BeginChild(u8'Суть вкладки главное', imgui.ImVec2(618, 369), false, imgui.WindowFlags.NoScrollWithMouse + (tab_settings == 13 and imgui.WindowFlags.NoScrollbar or 0))
 	local target = sh_settings_search.target
 	if not (target and target[1] == tab_settings and sh_settings_search.scroll_pending and os.clock() < sh_settings_search.expires) then
-		imgui.Scroller(u8'Суть вкладки главное', img_step[1][0], img_duration[1][0])
+		imgui.Scroller(u8'Суть вкладки главное', img_step[1][0], img_duration[1][0],
+            bit.bor(imgui.HoveredFlags.AllowWhenBlockedByActiveItem,
+                tab_settings == 5 and imgui.HoveredFlags.ChildWindows or 0))
 	end
 	if bool_reset_tab_scroll then
 		bool_reset_tab_scroll = false
@@ -9062,149 +12809,7 @@ function hall.settings()
 		return func_true_or_false_return
 	end
 	
-	if imgui.BeginPopupModal(u8'Изменить клавишу продолжения команды', null, imgui.WindowFlags.AlwaysAutoResize + imgui.WindowFlags.NoMove + imgui.WindowFlags.NoTitleBar) then
-		if imgui.IsKeyPressed(27, false) then imgui.CloseCurrentPopup() end
-		imgui.SetCursorPos(imgui.ImVec2(10, 10))
-		if imgui.InvisibleButton(u8'##Закрыть окно КПК', imgui.ImVec2(16, 16)) then
-			lockPlayerControl(false)
-			edit_key = false
-			imgui.CloseCurrentPopup()
-		end
-		imgui.SetCursorPos(imgui.ImVec2(16, 16))
-		local p = imgui.GetCursorScreenPos()
-		if imgui.IsItemHovered() then
-			imgui.GetWindowDrawList():AddCircleFilled(imgui.ImVec2(p.x - 0.4, p.y - 0.2), 7, imgui.GetColorU32Vec4(imgui.ImVec4(0.98, 0.32, 0.38 ,1.00)), 60)
-		else
-			imgui.GetWindowDrawList():AddCircleFilled(imgui.ImVec2(p.x - 0.4, p.y - 0.2), 7, imgui.GetColorU32Vec4(imgui.ImVec4(0.98, 0.42, 0.38 ,1.00)), 60)
-		end
-		imgui.SetCursorPos(imgui.ImVec2(10, 40))
-		imgui.BeginChild(u8'Назначение клавиши активации КПК', imgui.ImVec2(390, 181), false, imgui.WindowFlags.NoScrollbar)
-		
-		imgui.PushFont(font[3])
-		imgui.SetCursorPos(imgui.ImVec2(10, 0))
-		imgui.Text(u8'Нажмите на необходимую клавишу или комбинацию')
-		imgui.SetCursorPos(imgui.ImVec2(10, 25))
-		imgui.Text(u8'Текущая команда:')
-		imgui.SetCursorPos(imgui.ImVec2(135, 25))
-		if #enter_key == 0 then
-			imgui.TextColored(imgui.ImVec4(0.90, 0.22, 0.22 ,1.00), u8'Отсутствует')
-		else
-			local all_key = {}
-			for i = 1, #enter_key do
-				table.insert(all_key, vkeys.id_to_name(enter_key[i]))
-			end
-			imgui.TextColored(imgui.ImVec4(0.90, 0.63, 0.22 ,1.00), table.concat(all_key, ' + '))
-		end
-		imgui.PopFont()
-		gui.DrawLine({0, 50}, {381, 50}, cl.line)
-		
-		if imgui.IsMouseClicked(0) then
-			lua_thread.create(function()
-				wait(500)
-				setVirtualKeyDown(3, true)
-				wait(0)
-				setVirtualKeyDown(3, false)
-			end)
-		end
-		local currently_pressed_keys = rkeys.getKeys(true)
-		local pr_key_num = {13}
-		local pr_key_name = {u8'Enter'}
-		if #currently_pressed_keys ~= 0 then
-			local stop_hot = false
-			for i = 1, #currently_pressed_keys do
-				local parts = {}
-				for part in currently_pressed_keys[i]:gmatch('[^:]+') do
-					table.insert(parts, part)
-				end
-				if currently_pressed_keys[i] ~= u8'1:ЛКМ' and currently_pressed_keys[i] ~= '145:Scrol Lock' 
-				and currently_pressed_keys[i] ~= u8'2:ПКМ' then
-					pr_key_num[1] = tonumber(parts[1])
-					pr_key_name[1] = parts[2]
-				else
-					stop_hot = true
-				end
-			end
-			if not stop_key_move and not stop_hot then
-				if current_key == {u8'Enter', {13}} then end
-				current_key[1] = table.concat(pr_key_name, ' + ')
-				
-				current_key[2] = pr_key_num
-				stop_key_move = true
-				lua_thread.create(function()
-					wait(250)
-					stop_key_move = false
-				end)
-			end
-		end
-		if current_key[1] == nil then
-			current_key[1] = u8''
-		end
-		if current_key[1] ~= u8'Такая комбинация уже существует' then
-			imgui.PushFont(bold_font[3])
-			local calc = imgui.CalcTextSize(current_key[1])
-			imgui.SetCursorPos(imgui.ImVec2(195 - calc.x / 2, 80))
-			if calc.x >= 385 then
-				imgui.PopFont()
-				imgui.PushFont(font[3])
-				calc = imgui.CalcTextSize(current_key[1])
-				imgui.SetCursorPos(imgui.ImVec2(195 - calc.x / 2, 90))
-			end
-			imgui.TextColored(imgui.ImVec4(0.08, 0.64, 0.11, 1.00), current_key[1])
-			imgui.PopFont()
-		else
-			imgui.PushFont(font[3])
-			local calc = imgui.CalcTextSize(current_key[1])
-			imgui.SetCursorPos(imgui.ImVec2(195 - calc.x / 2, 90))
-			imgui.TextColored(imgui.ImVec4(0.90, 0.22, 0.22, 1.00), current_key[1])
-			imgui.PopFont()
-		end
-			
-			
-		if gui.Button(u8'Применить', {0, 144}, {185, 29}) then
-			if not compare_array_disable_order(setting.enter_key[1], current_key[2]) then
-				local is_hot_key_done = false
-				local num_hot_key_remove = 0
-				
-				if #all_keys ~= 0 and #current_key[2] ~= 0 then
-					for i = 1, #all_keys do
-						is_hot_key_done = compare_array_disable_order(all_keys[i], current_key[2])
-						if is_hot_key_done then break end
-					end
-					for i = 1, #all_keys do
-						if compare_array_disable_order(all_keys[i], setting.enter_key[1]) then
-							num_hot_key_remove = i
-							break
-						end
-					end
-				end
-				if is_hot_key_done then current_key = {u8'Такая комбинация уже существует', {}} end
-				if not is_hot_key_done then
-					if num_hot_key_remove ~= 0 then
-						table.remove(all_keys, num_hot_key_remove)
-						rkeys.unRegisterHotKey(setting.enter_key[1])
-					end
-					setting.enter_key[1] = current_key[2]
-					setting.enter_key[2] = current_key[1]
-					table.insert(all_keys, current_key[2])
-					rkeys.registerHotKey(current_key[2], 3, true, function() on_hot_key(setting.enter_key[1]) end)
-					lockPlayerControl(false)
-					edit_key = false
-					imgui.CloseCurrentPopup()
-					save()
-				end
-			else
-				lockPlayerControl(false)
-				edit_key = false
-				imgui.CloseCurrentPopup()
-			end
-		end
-		if gui.Button(u8'Очистить', {194, 144}, {186, 29}) then
-			current_key = {u8'Enter', {13}}
-		end
-			
-		imgui.EndChild()
-		imgui.EndPopup()
-	end
+	stroi.continue_editor()
 	sh_settings_search.scope = tab_settings
 	local search_target = sh_settings_search.target
 	if search_target and search_target[1] == tab_settings and os.clock() < sh_settings_search.expires then
@@ -9235,11 +12840,15 @@ function hall.settings()
 		
 		gui.Text(26, 181, 'Организация', font[3])
 		local bool_set_org = setting.org
-		setting.org = gui.ListTableMove({572, 181}, {u8'Больница Лос-Сантос', u8'Больница Сан-Фиерро', u8'Больница Лас-Вентурас', u8'Больница Джефферсон', u8'Центр Лицензирования', u8'Правительство', u8'Армия Лос-Сантос', u8'Армия Сан-Фиерро', u8'Пожарный департамент', u8'Тюрьма строгого режима', u8'Полиция Лос-Сантос', u8'Полиция Лас-Вентурас', u8'Полиция Сан-Фиерро', u8'Полиция Рэд-Каунти', u8'ФБР'}, setting.org, 'Select Organization')
+--> [SH-SMI]
+		setting.org = gui.ListTableMove({572, 181}, setmetatable({u8'Больница Лос-Сантос', u8'Больница Сан-Фиерро', u8'Больница Лас-Вентурас', u8'Больница Джефферсон', u8'Центр Лицензирования', u8'Правительство', u8'Армия Лос-Сантос', u8'Армия Сан-Фиерро', u8'Пожарный департамент', u8'Тюрьма строгого режима', u8'Полиция Лос-Сантос', u8'Полиция Лас-Вентурас', u8'Полиция Сан-Фиерро', u8'Полиция Рэд-Каунти', u8'ФБР'}, {__index = {[16]=u8'Радиостанция Лос-Сантос', [17]=u8'Радиостанция Лас-Вентурас', [18]=u8'Радиостанция Сан-Фиерро'}}), setting.org, 'Select Organization')
+--> [SH-SMI-End]
 		--setting.org = gui.ListTableMove({572, 181}, {u8'Больница Лос-Сантос', u8'Больница Сан-Фиерро', u8'Больница Лас-Вентурас', u8'Больница Джефферсон', u8'Центр Лицензирования', u8'Правительство', u8'Армия Лос-Сантос', u8'Армия Сан-Фиерро', u8'Пожарный департамент', u8'Тюрьма строгого режима', u8'СМИ Лос-Сантос', u8'СМИ Сан-Фиерро', u8'СМИ Лас-Вентурас'}, setting.org, 'Select Organization')
 		if setting.org ~= bool_set_org then
+            sh_voice.refresh_auto_z(true)
 			col_mb.title = convert_color(sh_audit.members_color("title"))
 			col_mb.work = convert_color(sh_audit.members_color("work"))
+			SMI.refresh_defaults()
 			remove_old_org_commands(setting.org, true)
 			if setting.org <= 4 then --> Для Больниц
 				for i = 1, #cmd_defoult.hospital do
@@ -9368,6 +12977,10 @@ function hall.settings()
 				end
 			end
 			
+--> [SH-SMI]
+        if SMI.enabled() then SMI.install_commands(true) end
+        if not SMI.enabled() then windows.smi[0] = false end
+--> [SH-SMI-End]
 			afind_bind(setting.police_settings.afind)
 			swanted_bind()
 			if setting.org < 11 or setting.org > 15 then windows.swanted[0] = false end
@@ -9707,22 +13320,25 @@ function hall.settings()
           save()
         end
         
+        imgui.PushFont(font[3])
+        local wrap_field_x=26+imgui.CalcTextSize(u8'Переносить текст после достижения').x+8
+        imgui.PopFont()
         if setting.wrap_text_chat.func then
           gui.Text(26, 725, 'Переносить текст после достижения', font[3])
           local bool_set_wrap = setting.wrap_text_chat.num_char
-          setting.wrap_text_chat.num_char = gui.InputText({274, 725}, 30, setting.wrap_text_chat.num_char, u8'Количество символов переносимого текста', 4, u8'Число', 'num')
+          setting.wrap_text_chat.num_char = gui.InputText({wrap_field_x, 725}, 30, setting.wrap_text_chat.num_char, u8'Количество символов переносимого текста', 4, u8'Число', 'num')
           if setting.wrap_text_chat.num_char ~= bool_set_wrap then
             if setting.wrap_text_chat.num_char == '' then
               setting.wrap_text_chat.num_char = '128'
             end
             save()
           end
-          gui.Text(320, 725, 'символов', font[3])
+          gui.Text(wrap_field_x+46, 725, 'символов', font[3])
         else
           imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(0.50, 0.50, 0.50, 0.50))
           gui.Text(26, 725, 'Переносить текст после достижения', font[3])
-          gui.Text(320, 725, 'символов', font[3])
-          gui.InputFalse(setting.wrap_text_chat.num_char, 274, 725, 30)
+          gui.Text(wrap_field_x+46, 725, 'символов', font[3])
+          gui.InputFalse(setting.wrap_text_chat.num_char, wrap_field_x, 725, 30)
           imgui.PopStyleColor(1)
         end
 
@@ -9966,9 +13582,30 @@ function hall.settings()
 			]]
 		elseif setting.org == 5 then
 			new_draw(16, 63)
-			gui.Text(26, 24, 'Как скопировать цены', bold_font[1])
-			gui.Text(26, 43, 'Введите /givelic [ID игрока] и выберите последний пункт меню:', font[3])
-			gui.Text(26, 60, '[SH] Скопировать цены лицензий в ценовую политику', font[3])
+			do
+				local muted_price = imgui.ImVec4(0.50, 0.50, 0.50, 0.90)
+				gui.Text(26, 24, 'Как скопировать цены', bold_font[1])
+				local function price_row(y, parts)
+					local x = 26
+					for _, part in ipairs(parts) do
+						imgui.PushFont(font[3])
+						local w = imgui.CalcTextSize(u8(part[1])).x
+						imgui.PopFont()
+						if part[2] then
+							gui.Draw({x, y - 1}, {w + 12, 17}, cl.bg, 4, 15)
+							gui.Text(x + 6, y, part[1], font[3])
+							x = x + w + 12 + 6
+						else
+							imgui.PushStyleColor(imgui.Col.Text, muted_price)
+							gui.Text(x, y, part[1], font[3])
+							imgui.PopStyleColor(1)
+							x = x + w + 6
+						end
+					end
+				end
+				price_row(41, {{'Введите', false}, {'/givelic [ID игрока]', true}, {'и выберите последний пункт меню:', false}})
+				price_row(60, {{'[SH] Скопировать цены лицензий в ценовую политику', true}})
+			end
 			new_draw(89, 514)
 			
 			gui.DrawLine({109, 89}, {109, 597}, cl.line)
@@ -10646,9 +14283,8 @@ function hall.settings()
 			local popup = u8'Клавиша подтверждения Авто Heal'
 			if gui.BeginReveal(heal_progress, heal_y + 53, 36) then
 				gui.DrawLine({16, heal_y + 53}, {602, heal_y + 53}, cl.line)
-				local key_label = #key[2] > 0 and u8:decode(key[1]) or 'Не назначена'
-				gui.Text(26, heal_y + 63, 'Клавиша подтверждения — ' .. key_label, font[3])
-				if gui.Button(u8'Изменить...##autoheal_key', {491, heal_y + 58}, {99, 25}) and setting.autoheal.func then
+				local key_label = #key[2] > 0 and u8:decode(key[1]) or nil
+				if sh_ui.key_row('autoheal_key',heal_y+58,'Клавиша подтверждения',key_label,'Изменить клавишу',not setting.autoheal.func,nil,not setting.autoheal.func) then
 					current_key = {'', {}}
 					lockPlayerControl(true)
 					edit_key = true
@@ -10956,6 +14592,8 @@ function hall.settings()
 			end
 			gui.TextInfo({26, 116 + stroi_off}, {'Позволяет выписывать штрафы по АК, активация /ticket'})
 			stroi_off = stroi_off + 72
+			sh_audit.police_update_settings(88 + stroi_off)
+			stroi_off = stroi_off + 72
 			new_draw(88 + stroi_off, 53)
 			gui.Text(26, 98 + stroi_off, 'Быстрое включение сирены', font[3])
 			imgui.SetCursorPos(imgui.ImVec2(561, 93 + stroi_off))
@@ -11081,23 +14719,8 @@ function hall.settings()
 			imgui.SetCursorPos(imgui.ImVec2(561, pos_auto_z + 5))
 			if gui.Switch(u8'##ztoggle', setting.police_settings.auto_zm.func) then
 				setting.police_settings.auto_zm.func = not setting.police_settings.auto_zm.func
-				if setting.police_settings.auto_zm.func then
-					if #setting.police_settings.auto_zm.key[2] ~= 0 then
-						rkeys.registerHotKey(setting.police_settings.auto_zm.key[2], 3, true, send_z)
-						table.insert(all_keys, setting.police_settings.auto_zm.key[2])
-					end
-				else
-					if #setting.police_settings.auto_zm.key[2] ~= 0 then
-						rkeys.unRegisterHotKey(setting.police_settings.auto_zm.key[2])
-						for i, key in ipairs(all_keys) do
-							if compare_array_disable_order(key, setting.police_settings.auto_zm.key[2]) then
-								table.remove(all_keys, i)
-								break
-							end
-						end
-					end
-					auto_z_state.range = false
-				end
+                sh_voice.refresh_auto_z(true)
+                if not setting.police_settings.auto_zm.func then auto_z_state.range=false end
 				save()
 			end
 			if setting.police_settings.auto_zm.func then
@@ -11164,27 +14787,10 @@ function hall.settings()
 					save()
 					imgui.CloseCurrentPopup()
 				end
-				local bool_result_z = key_edit(u8'Изменить клавишу подтверждения авто /z', setting.police_settings.auto_zm.key)
-				if bool_result_z[1] then
-					if setting.police_settings.auto_zm.func then
-						local old_key_to_remove = setting.police_settings.auto_zm.key[2]
-						if #old_key_to_remove > 0 then
-							rkeys.unRegisterHotKey(old_key_to_remove)
-							for i, key in ipairs(all_keys) do
-								if compare_array_disable_order(key, old_key_to_remove) then
-									table.remove(all_keys, i)
-									break
-								end
-							end
-						end
-					end
-					setting.police_settings.auto_zm.key = bool_result_z[2]
-					if setting.police_settings.auto_zm.func and #setting.police_settings.auto_zm.key[2] > 0 then
-						rkeys.registerHotKey(setting.police_settings.auto_zm.key[2], 3, true, send_z)
-						table.insert(all_keys, setting.police_settings.auto_zm.key[2])
-					end
-					lua_thread.create(function() wait(0) save() end)
-				end
+				local bool_result_z = key_edit(u8'Изменить клавишу подтверждения авто /z', setting.police_settings.auto_zm.key, true)
+                if bool_result_z[1] then
+                    sh_voice.apply_auto_z_key(bool_result_z[2])
+                end
 				imgui.EndChild()
 				imgui.EndPopup()
 			end
@@ -11560,6 +15166,8 @@ function hall.settings()
 			imgui.Dummy(imgui.ImVec2(0, 12))
 		end
 	
+	elseif tab_settings == 26 then
+        sh_voice.settings()
 	elseif tab_settings == 25 then
 		stroi.draw_embedded(602, 369)
 	elseif tab_settings == 7 then
@@ -11773,8 +15381,7 @@ function hall.settings()
 			save()
 		end
 		gui.DrawLine({16, 305}, {602, 305}, cl.line)
-		gui.Text(26, 315, 'Клавиша для остановки отыгровки - ' .. setting.act_key[2], font[3])
-		if gui.Button(u8'Изменить...', {491, 311}, {99, 25}) then
+		if sh_ui.key_row('roleplay_stop',311,'Клавиша для остановки отыгровки',#setting.act_key[1]>0 and u8:decode(setting.act_key[2]) or nil,'Изменить клавишу') then
 			imgui.OpenPopup(u8'Изменить клавишу деактивации команды')
 			lockPlayerControl(true)
 			edit_key = true
@@ -11784,8 +15391,7 @@ function hall.settings()
 		gui.DrawLine({16, 341}, {602, 341}, cl.line)
 		sh_roleplay.command_row('stop', 'Команда для остановки отыгровки', 351)
 		gui.DrawLine({16, 377}, {602, 377}, cl.line)
-		gui.Text(26, 387, 'Клавиша для продолжения отыгровки - ' .. setting.enter_key[2], font[3])
-		if gui.Button(u8'Изменить...##клавишу продолжения', {491, 383}, {99, 25}) then
+		if sh_ui.key_row('roleplay_continue',383,'Клавиша для продолжения отыгровки',#setting.enter_key[1]>0 and u8:decode(setting.enter_key[2]) or nil,'Изменить клавишу') then
 			imgui.OpenPopup(u8'Изменить клавишу продолжения команды')
 			lockPlayerControl(true)
 			edit_key = true
@@ -12019,7 +15625,7 @@ function hall.settings()
 			gui.DrawLine({16, 637}, {602, 637}, cl.line)
 			gui.Text(26, 647, 'Введите значение в минутах', font[3])
 			local bool_save_input_afk = setting.kick_afk.time_kick
-			setting.kick_afk.time_kick = gui.InputText({417, 649}, 164, setting.kick_afk.time_kick, u8'АФК кик', 4, u8'Введите значение', 'num')
+			setting.kick_afk.time_kick = gui.InputText({529, 649}, 52, setting.kick_afk.time_kick, u8'АФК кик', 5, u8'Введите значение', 'num')
 			if setting.kick_afk.time_kick ~= bool_save_input_afk then
 				save()
 			end
@@ -12034,6 +15640,7 @@ function hall.settings()
 		end
 		imgui.SetCursorPos(imgui.ImVec2(0, 637 + 72 * afk_progress))
 		imgui.Dummy(imgui.ImVec2(0, 12))
+        sh_timers.payday_settings(661+72*afk_progress)
 	elseif tab_settings == 10 then
 		local function accent_col(num_acc, color_acc, color_acc_act)
 			imgui.SetCursorPos(imgui.ImVec2(278 + (num_acc * 43), 224))
@@ -12783,8 +16390,8 @@ function hall.settings()
 			gui.TextInfo({26, 134}, {'Передав в аргумент id игрока, Вы сразу начнёте собеседование с этим игроком.'})
 			gui.EndReveal()
 		end
-	elseif tab_settings == 18 then --> Напоминания
-		cmd_amd_key_tab(5)
+	elseif tab_settings == 18 then --> Таймеры
+        cmd_amd_key_tab(5)
 	elseif tab_settings == 19 then --> Статистика
 		cmd_amd_key_tab(6)
 		new_draw(106, 35)
@@ -12795,11 +16402,11 @@ function hall.settings()
 			save()
 		end
 		local stat_progress = gui.RevealProgress('online_statistics_settings', setting.stat_on_screen.func)
-		if gui.BeginReveal(stat_progress, 152, 425) then
+		if gui.BeginReveal(stat_progress, 152, 461) then
 
-			new_draw(160, 395)	--new_draw(160, 431)
+			new_draw(160, 431)	--new_draw(160, 431)
 
-			for ps = 0, 11 do
+			for ps = 0, 12 do
 				gui.DrawLine({16, 195 + (ps * 36)}, {602, 195 + (ps * 36)}, cl.line)
 			end
 			
@@ -12857,12 +16464,17 @@ function hall.settings()
 				setting.stat_on_screen.dialog = not setting.stat_on_screen.dialog
 				save()
 			end
-			gui.Text(26, 493, 'Прозрачность окна', font[3])
+			gui.Text(26, 493, 'Показывать норму онлайна', font[3])
+			imgui.SetCursorPos(imgui.ImVec2(561, 488))
+			if gui.Switch('##SHStatNormHUD', setting.stat_on_screen.norm) then
+				setting.stat_on_screen.norm = not setting.stat_on_screen.norm; save()
+			end
+			gui.Text(26, 529, 'Прозрачность окна', font[3])
 			local bool_visible = imgui.new.float(setting.stat_on_screen.visible)
-			setting.stat_on_screen.visible = gui.SliderBar('##Прозрачность текста', bool_visible, 0, 100, 180, {415, 490})
+			setting.stat_on_screen.visible = gui.SliderBar('##Прозрачность текста', bool_visible, 0, 100, 180, {415, 526})
 			setting.stat_on_screen.visible = round(setting.stat_on_screen.visible, 0.1)
-			gui.Text(26, 529, 'Позиция окна на экране', font[3])
-			if gui.Button(u8'Изменить...', {492, 524}, {100, 27}) then
+			gui.Text(26, 565, 'Позиция окна на экране', font[3])
+			if gui.Button(u8'Изменить...', {492, 560}, {100, 27}) then
 				ch_pos_on_stat()
 			end
 			--gui.Text(26, 565, 'Приостанавливать онлайн в заданное время', font[3])
@@ -12874,6 +16486,7 @@ function hall.settings()
 			imgui.Dummy(imgui.ImVec2(0, 21))
 			gui.EndReveal()
 		end
+		sh_ui.norm_panel(164 + 461 * stat_progress, 586)
 	elseif tab_settings == 20 then --> Музыка
 		cmd_amd_key_tab(7)
 	elseif tab_settings == 21 then --> Рп зона
@@ -13788,9 +17401,11 @@ if imgui.BeginPopupModal(u8'Подтверждение удаления команды2' .. i, null, imgui.W
 			edit_key = true
 			key_bool_cur = bl_cmd.key[2]
 		end
-		local bool_result = key_edit(u8'Назначить клавишу активации в редакторе команд', bl_cmd.key)
+		local bool_result = key_edit(u8'Назначить клавишу активации в редакторе команд', bl_cmd.key, true)
 		if bool_result[1] then
-			bl_cmd.key = bool_result[2]
+			local assigned, problem = sh_audit.apply_command_key(bl_cmd, bool_result[2])
+			if assigned then bl_cmd.key = assigned
+			elseif problem then sampAddChatMessage('[SH]{FFFFFF} Эта комбинация уже занята в скрипте.', 0xFF5345) end
 		end
 		gui.Text(438, 26, 'Доступ к команде', font[3])
 		bl_cmd.rank = gui.Counter({799, 26}, u8'С ' .. bl_cmd.rank .. u8' ранга', bl_cmd.rank, 1, 10, u8'Доступ ранга для команды')
@@ -16062,421 +19677,15 @@ if not edit_rp_q_sob and not edit_rp_fit_sob and not run_sob then
 	imgui.EndChild()
 end
 
-function hall.reminder()
-	local color_ItemActive = imgui.ImVec4(0.20, 0.20, 0.20, 1.00)
-	local color_ItemHovered = imgui.ImVec4(0.24, 0.24, 0.24, 1.00)
-	if setting.cl == 'White' then
-		color_ItemActive = imgui.ImVec4(0.78, 0.78, 0.78, 1.00)
-		color_ItemHovered = imgui.ImVec4(0.83, 0.83, 0.83, 1.00)
-	end
-	
-	imgui.SetCursorPos(imgui.ImVec2(4, 39))
-	imgui.BeginChild(u8'Напоминания', imgui.ImVec2(840, 369), false, imgui.WindowFlags.NoMove + imgui.WindowFlags.NoScrollWithMouse)
-	imgui.Scroller(u8'Напоминания', img_step[1][0], img_duration[1][0], imgui.HoveredFlags.AllowWhenBlockedByActiveItem)
-	
-	if new_reminder then
-		gui.DrawBox({16, 16}, {808, 37}, cl.tab, cl.line, 7, 15)
-		gui.Text(26, 26, 'Текст напоминания', font[3])
-		new_rem.text = gui.InputText({169, 28}, 635, new_rem.text, u8'Текст напоминания', 400, u8'Введите текст')
-		
-		gui.DrawBox({16, 63}, {265, 296}, cl.tab, cl.line, 7, 15)
-		gui.Text(32, 71, getMonthName(new_rem.mon) .. ' ' .. tostring(new_rem.year) .. ' г.', bold_font[1])
-		gui.DrawLine({16, 99}, {281, 99}, cl.line)
-		
-		--local bool_date_td = get_today_date()
-		local bool_week_td = getMonthInfo(new_rem.mon, new_rem.year)
-		
-		
-		imgui.SetCursorPos(imgui.ImVec2(195, 66))
-		if imgui.InvisibleButton(u8'##На месяц назад',  imgui.ImVec2(30, 30)) then
-			new_rem.mon = new_rem.mon - 1
-			new_rem.day = 1
-			if new_rem.mon == 0 then
-				new_rem.mon = 12
-				new_rem.year = new_rem.year - 1
-			end
-		end
-		if imgui.IsItemActive() then
-			gui.FaText(204, 70, fa.ANGLE_LEFT, fa_font[5], imgui.ImVec4(0.83, 0.34, 0.34 ,1.00))
-		else
-			gui.FaText(204, 70, fa.ANGLE_LEFT, fa_font[5], imgui.ImVec4(0.83, 0.14, 0.14 ,1.00))
-		end
-		
-		imgui.SetCursorPos(imgui.ImVec2(242, 66))
-		if imgui.InvisibleButton(u8'##На месяц вперёд',  imgui.ImVec2(30, 30)) then
-			new_rem.mon = new_rem.mon + 1
-			new_rem.day = 1
-			if new_rem.mon == 13 then
-				new_rem.mon = 1
-				new_rem.year = new_rem.year + 1
-			end
-		end
-		if imgui.IsItemActive() then
-			gui.FaText(252, 70, fa.ANGLE_RIGHT, fa_font[5], imgui.ImVec4(0.83, 0.34, 0.34 ,1.00))
-		else
-			gui.FaText(252, 70, fa.ANGLE_RIGHT, fa_font[5], imgui.ImVec4(0.83, 0.14, 0.14 ,1.00))
-		end
-		
-		local bool_all_week = {u8'ПН', u8'ВТ', u8'СР', u8'ЧТ', u8'ПТ', u8'СБ', u8'ВС'}
-		imgui.PushFont(font[3])
-		for i = 1, 7 do
-			imgui.PushFont(font[3])
-			local week_calc = imgui.CalcTextSize(bool_all_week[i])
-			imgui.PopFont()
-			imgui.SetCursorPos(imgui.ImVec2(5 - (week_calc.x / 2) + (i * 36), 110))
-			imgui.TextColored(imgui.ImVec4(0.30, 0.30, 0.30, 1.00), bool_all_week[i])
-		end
-		imgui.PopFont()
-		
-		
-		local y_pos_pl = 4
-		local week_bool = bool_week_td[1]
-		for i = 1, bool_week_td[2] do
-			imgui.PushFont(font[3])
-			local num_calc = imgui.CalcTextSize(tostring(i))
-			imgui.PopFont()
-			local pos_x_num = math.floor(5 - (num_calc.x / 2) + (week_bool * 36))
-			imgui.SetCursorPos(imgui.ImVec2(pos_x_num - 13 + (num_calc.x / 2), 147 - 13 + y_pos_pl))
-			if imgui.InvisibleButton(u8'##Выбор числа месяца' .. i,  imgui.ImVec2(26, 26)) then
-				new_rem.day = i
-			end
-			if imgui.IsItemHovered() then
-				gui.DrawCircle({pos_x_num + (num_calc.x / 2), 147.5 + y_pos_pl}, 13.5, imgui.ImVec4(0.30, 0.30, 0.30 ,1.00))
-			end
-			if i == new_rem.day then
-				gui.DrawCircle({pos_x_num + (num_calc.x / 2), 147.5 + y_pos_pl}, 13.5, imgui.ImVec4(0.83, 0.14, 0.14 ,1.00))
-			end
-			gui.Text(pos_x_num, 140 + y_pos_pl, tostring(i), font[3])
-			
-			if week_bool == 7 then
-				y_pos_pl = y_pos_pl + 36
-				week_bool = 1
-			else
-				week_bool = week_bool + 1
-			end
-		end
-		
-		gui.DrawBox({289, 63}, {99, 253}, cl.tab, cl.line, 7, 15)
-		for i = 1, 7 do
-			gui.Text(299, 42 + (i * 35), u8:decode(bool_all_week[i]), font[3])
-			imgui.SetCursorPos(imgui.ImVec2(348, 37 + (i * 35)))
-			if gui.Switch(u8'##Повтор week' .. i, new_rem.repeats[i]) then
-				new_rem.repeats[i] = not new_rem.repeats[i]
-			end
-		end
-		gui.DrawBox({289, 324}, {99, 35}, cl.tab, cl.line, 7, 15)
-		gui.Text(299, 333, 'Звук', font[3])
-		imgui.SetCursorPos(imgui.ImVec2(348, 328))
-		if gui.Switch(u8'##Звуковой сигнал напоминания', new_rem.sound) then
-			new_rem.sound = not new_rem.sound
-		end
-
-		
-		if #tostring(new_rem.min) == 1 then
-			new_rem.min = '0'..new_rem.min
-		end
-		if #tostring(new_rem.hour) == 1 then
-			new_rem.hour = '0'..new_rem.hour
-		end
-		
-		gui.Draw({500, 181}, {228, 60}, cl.tab, 7, 15)
-		gui.Text(606, 173, ':', bold_font[2])
-		gui.Text(480, 202, 'Ч', bold_font[1])
-		gui.Text(737, 202, 'МИН', bold_font[1])
-		
-		--> ЧАСЫ
-		imgui.SetCursorPos(imgui.ImVec2(520, 53))
-		imgui.BeginChild(u8'Часы', imgui.ImVec2(90, 316), false, imgui.WindowFlags.NoMove + imgui.WindowFlags.NoScrollWithMouse + imgui.WindowFlags.NoScrollbar)
-		local mouse_pos = imgui.GetMousePos() * 2
-		if start_child[1] then
-			start_child[1] = false
-			imgui.SetScrollY(last_child_y[1])
-		end
-		if imgui.IsMouseDown(0) and child_clicked[1] then
-			imgui.SetScrollY(last_child_y[1] + (last_mouse_pos[1] - mouse_pos.y))
-		else
-			last_mouse_pos[1] = mouse_pos.y
-			last_child_y[1] = imgui.GetScrollY()
-			if last_child_y[1] % 60 == 0 then
-				new_rem.hour = last_child_y[1] / 60
-			elseif last_child_y[1] % 60 >= 30 then
-				last_child_y[1] = last_child_y[1] + 1
-				imgui.SetScrollY(last_child_y[1])
-			else
-				last_child_y[1] = last_child_y[1] - 1
-				imgui.SetScrollY(last_child_y[1])
-			end
-		end
-		
-		for i = 0, 23 do
-			if i <= 9 then
-				i = '0' .. tostring(i)
-			end
-			imgui.PushFont(bold_font[2])
-			calc_num = imgui.CalcTextSize(tostring(i))
-			imgui.PopFont()
-			gui.Text(36 - (calc_num.x / 2), 125 + (i * 60), tostring(i), bold_font[2])
-		end
-		
-		imgui.Dummy(imgui.ImVec2(0, 125))
-		if setting.cl == 'Black' then
-			gui.Draw({0, imgui.GetScrollY() - 72}, {90, 200}, imgui.ImVec4(0.10, 0.10, 0.10, 0.96))
-			gui.Draw({0, imgui.GetScrollY() + 188}, {90, 200}, imgui.ImVec4(0.10, 0.10, 0.10, 0.96))
-		else
-			gui.Draw({0, imgui.GetScrollY() - 72}, {90, 200}, imgui.ImVec4(0.93, 0.93, 0.93, 0.90))
-			gui.Draw({0, imgui.GetScrollY() + 188}, {90, 200}, imgui.ImVec4(0.93, 0.93, 0.93, 0.90))
-		end
-		imgui.EndChild()
-		if imgui.IsItemClicked() then
-			child_clicked[1] = true
-		end
-		
-		--> МИНУТЫ
-		imgui.SetCursorPos(imgui.ImVec2(640, 53))
-		imgui.BeginChild(u8'Минуты', imgui.ImVec2(90, 316), false, imgui.WindowFlags.NoMove + imgui.WindowFlags.NoScrollWithMouse + imgui.WindowFlags.NoScrollbar)
-		local mouse_pos = imgui.GetMousePos() * 2
-		if start_child[2] then
-			start_child[2] = false
-			imgui.SetScrollY(last_child_y[2])
-		end
-		if imgui.IsMouseDown(0) and child_clicked[2] then
-			imgui.SetScrollY(last_child_y[2] + (last_mouse_pos[2] - mouse_pos.y))
-		else
-			last_mouse_pos[2] = mouse_pos.y
-			last_child_y[2] = imgui.GetScrollY()
-			if last_child_y[2] % 60 == 0 then
-				new_rem.min = last_child_y[2] / 60
-			elseif last_child_y[2] % 60 >= 30 then
-				last_child_y[2] = last_child_y[2] + 1
-				imgui.SetScrollY(last_child_y[2])
-			else
-				last_child_y[2] = last_child_y[2] - 1
-				imgui.SetScrollY(last_child_y[2])
-			end
-		end
-		
-		for i = 0, 59 do
-			if i <= 9 then
-				i = '0' .. tostring(i)
-			end
-			imgui.PushFont(bold_font[2])
-			calc_num = imgui.CalcTextSize(tostring(i))
-			imgui.PopFont()
-			gui.Text(36 - (calc_num.x / 2), 125 + (i * 60), tostring(i), bold_font[2])
-		end
-		
-		imgui.Dummy(imgui.ImVec2(0, 125))
-		if setting.cl == 'Black' then
-			gui.Draw({0, imgui.GetScrollY() - 72}, {90, 200}, imgui.ImVec4(0.10, 0.10, 0.10, 0.96))
-			gui.Draw({0, imgui.GetScrollY() + 188}, {90, 200}, imgui.ImVec4(0.10, 0.10, 0.10, 0.96))
-		else
-			gui.Draw({0, imgui.GetScrollY() - 72}, {90, 200}, imgui.ImVec4(0.93, 0.93, 0.93, 0.90))
-			gui.Draw({0, imgui.GetScrollY() + 188}, {90, 200}, imgui.ImVec4(0.93, 0.93, 0.93, 0.90))
-		end
-		imgui.EndChild()
-		if imgui.IsItemClicked() then
-			child_clicked[2] = true
-		end
-		
-		if imgui.IsMouseReleased(0) then
-			child_clicked = {false, false}
-		end
-	else
-		if #setting.reminder == 0 then
-			if setting.cl == 'White' then
-				imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(0.40, 0.40, 0.40, 1.00))
-			else
-				imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(0.50, 0.50, 0.50, 1.00))
-			end
-			gui.Text(375, 165, 'Пусто', bold_font[3])
-			imgui.PopStyleColor(1)
-		else
-			local function format_date_time(day, month, year, hour, minute)
-				day = tonumber(day)
-				month = tonumber(month)
-				year = tonumber(year)
-				hour = tonumber(hour)
-				minute = tonumber(minute)
-				local months = {
-					'Января', 'Февраля', 'Марта', 'Апреля', 'Мая', 'Июня',
-					'Июля', 'Августа', 'Сентября', 'Октября', 'Ноября', 'Декабря'
-				}
-				
-				return string.format('%d %s %d г. в %02d:%02d', day, months[month], year, hour, minute)
-			end
-			
-			local function get_repeats(repeats)
-				local daysOfWeek = {'ПН', 'ВТ', 'СР', 'ЧТ', 'ПТ', 'СБ', 'ВС'}
-				local result = {}
-				
-				for i, isRepeat in ipairs(repeats) do
-					if isRepeat then
-						table.insert(result, daysOfWeek[i])
-					end
-				end
-				
-				if #result == 0 then
-					return 'Без повторений'
-				elseif #result == 7 then
-					return 'Повтор каждый день'
-				elseif #result == 5 and table.concat(result, ', ') == 'ПН, ВТ, СР, ЧТ, ПТ' then
-					return 'Повтор в будние дни'
-				else
-					return 'Повтор в ' .. table.concat(result, ', ')
-				end
-			end
-			
-			if reminder_move ~= 0 then
-				reminder_anim_index = reminder_move
-				reminder_anim = reminder_anim + (anim * 6)
-				if reminder_anim > 1 then reminder_anim = 1 end
-			elseif reminder_anim > 0 then
-				reminder_anim = reminder_anim - (anim * 6)
-				if reminder_anim < 0 then reminder_anim = 0 end
-			end
-			for i = 1, #setting.reminder do
-				local pos_y_pl = (i - 1) * 85
-				local rep_rem = get_repeats(setting.reminder[i].repeats)
-				local wrapped_text, newline_count = wrapText(u8:decode(setting.reminder[i].text), 95, 95)
-				local opened = reminder_move == i
-				local sliding = reminder_anim_index == i and reminder_anim > 0
-				local card_w = sliding and (808 - (88 * reminder_anim)) or 808
-				imgui.SetCursorPos(imgui.ImVec2(16, 16 + pos_y_pl))
-				if imgui.InvisibleButton(u8'##Напоминание' .. i, imgui.ImVec2(card_w, 75)) then
-					reminder_move = opened and 0 or i
-				end
-				local card_hovered = imgui.IsItemHovered()
-				if setting.cl == 'Black' then
-					if imgui.IsItemActive() or opened or sliding then
-						gui.Draw({16, 16 + pos_y_pl}, {808, 75}, imgui.ImVec4(0.12, 0.12, 0.12, 1.00), 7, 15)
-					elseif card_hovered then
-						gui.Draw({16, 16 + pos_y_pl}, {808, 75}, imgui.ImVec4(0.15, 0.15, 0.15, 1.00), 7, 15)
-					else
-						gui.Draw({16, 16 + pos_y_pl}, {808, 75}, cl.tab, 7, 15)
-					end
-				else
-					if imgui.IsItemActive() or opened or sliding then
-						gui.Draw({16, 16 + pos_y_pl}, {808, 75}, imgui.ImVec4(0.88, 0.86, 0.84, 1.00), 7, 15)
-					elseif card_hovered then
-						gui.Draw({16, 16 + pos_y_pl}, {808, 75}, imgui.ImVec4(0.92, 0.90, 0.88, 1.00), 7, 15)
-					else
-						gui.Draw({16, 16 + pos_y_pl}, {808, 75}, cl.tab, 7, 15)
-					end
-				end
-				gui.DrawLine({16, 53 + pos_y_pl}, {824, 53 + pos_y_pl}, cl.line)
-				if setting.reminder[i].text ~= '' then
-					gui.Text(26, 26 + pos_y_pl,wrapped_text, font[3])
-				else
-					gui.Text(26, 26 + pos_y_pl, 'Без названия', font[3])
-				end
-				gui.Draw({26, 63 + pos_y_pl}, {6, 19}, imgui.ImVec4(1.00, 0.58, 0.00, 1.00))
-				gui.Text(40, 64 + pos_y_pl, format_date_time(setting.reminder[i].day, setting.reminder[i].mon, setting.reminder[i].year, setting.reminder[i].hour, setting.reminder[i].min), font[3])
-				if not sliding then
-					imgui.PushFont(font[3])
-					local calc_rep = imgui.CalcTextSize(u8(rep_rem))
-					imgui.PopFont()
-					gui.Text(814 - calc_rep.x, 64 + pos_y_pl, rep_rem, font[3])
-					if setting.reminder[i].sound then
-						imgui.PushFont(fa_font[3])
-						local calc_vol = imgui.CalcTextSize(fa.VOLUME_HIGH)
-						imgui.PopFont()
-						gui.FaText(814 - calc_vol.x, 26 + pos_y_pl, fa.VOLUME_HIGH, fa_font[3], imgui.ImVec4(1.00, 1.00, 1.00, 1.00))
-					end
-				else
-					local anim_w = 44 * reminder_anim
-					local edit_x = 824 - (88 * reminder_anim)
-					local del_x = 824 - (44 * reminder_anim)
-					imgui.SetCursorPos(imgui.ImVec2(edit_x, 16 + pos_y_pl))
-					if imgui.InvisibleButton(u8'##Редактировать напоминание' .. i, imgui.ImVec2(anim_w, 75)) then
-						local src = setting.reminder[i]
-						new_reminder = true
-						edit_rem = i
-						reminder_move = 0
-						reminder_anim = 0
-						new_rem = {
-							text = src.text,
-							year = src.year,
-							mon = src.mon,
-							day = src.day,
-							hour = src.hour,
-							min = src.min,
-							repeats = {},
-							sound = src.sound,
-							last_triggered_day = src.last_triggered_day
-						}
-						for k = 1, 7 do
-							new_rem.repeats[k] = src.repeats[k] and true or false
-						end
-						last_child_y = {tonumber(src.hour) * 60, tonumber(src.min) * 60}
-						start_child = {true, true}
-					end
-					local edit_hovered = imgui.IsItemHovered()
-					gui.Draw({edit_x, 16 + pos_y_pl}, {anim_w, 75}, edit_hovered and imgui.ImVec4(1.00, 0.70, 0.15, 1.00) or imgui.ImVec4(0.95, 0.63, 0.05, 1.00), 0, 0)
-					gui.FaText(edit_x + (anim_w / 2) - 11, 42 + pos_y_pl, fa.PEN_RULER, fa_font[3], imgui.ImVec4(1.00, 1.00, 1.00, reminder_anim))
-					
-					imgui.SetCursorPos(imgui.ImVec2(del_x, 16 + pos_y_pl))
-					if imgui.InvisibleButton(u8'##Удалить напоминание' .. i, imgui.ImVec2(anim_w, 75)) then
-						del_rem = i
-						reminder_move = 0
-						reminder_anim = 0
-						imgui.OpenPopup(u8'Подтверждение удаления напоминания')
-					end
-					local del_hovered = imgui.IsItemHovered()
-					gui.Draw({del_x, 16 + pos_y_pl}, {anim_w, 75}, del_hovered and imgui.ImVec4(1.00, 0.38, 0.35, 1.00) or imgui.ImVec4(0.94, 0.29, 0.27, 1.00), 7, 10)
-					gui.FaText(del_x + (anim_w / 2) - 11, 42 + pos_y_pl, fa.TRASH, fa_font[3], imgui.ImVec4(1.00, 1.00, 1.00, reminder_anim))
-				end
-			end
-			
-			if imgui.BeginPopupModal(u8'Подтверждение удаления напоминания', null, imgui.WindowFlags.AlwaysAutoResize + imgui.WindowFlags.NoMove + imgui.WindowFlags.NoTitleBar) then
-				if imgui.IsKeyPressed(27, false) then imgui.CloseCurrentPopup() end
-				imgui.SetCursorPos(imgui.ImVec2(10, 10))
-				if imgui.InvisibleButton(u8'##Закрыть окно удаления напоминания', imgui.ImVec2(16, 16)) then
-					imgui.CloseCurrentPopup()
-				end
-				imgui.SetCursorPos(imgui.ImVec2(16, 16))
-				local p = imgui.GetCursorScreenPos()
-				if imgui.IsItemHovered() then
-					imgui.GetWindowDrawList():AddCircleFilled(imgui.ImVec2(p.x - 0.4, p.y - 0.2), 7, imgui.GetColorU32Vec4(imgui.ImVec4(0.98, 0.32, 0.38 ,1.00)), 60)
-				else
-					imgui.GetWindowDrawList():AddCircleFilled(imgui.ImVec2(p.x - 0.4, p.y - 0.2), 7, imgui.GetColorU32Vec4(imgui.ImVec4(0.98, 0.42, 0.38 ,1.00)), 60)
-				end
-				gui.DrawLine({10, 31}, {346, 31}, cl.line)
-				imgui.PushFont(bold_font[1])
-				local calc_confirm = imgui.CalcTextSize(u8('Подтверждение'))
-				imgui.PopFont()
-				gui.Text(136 - (calc_confirm.x / 2), (31 - calc_confirm.y) / 2, 'Подтверждение', bold_font[1])
-				imgui.SetCursorPos(imgui.ImVec2(6, 40))
-				imgui.BeginChild(u8'Подтверждение удаления напоминания ', imgui.ImVec2(261, 90), false, imgui.WindowFlags.NoScrollbar)
-				
-				gui.Text(25, 5, 'Вы уверены, что хотите удалить \n				 напоминание?', font[3])
-				if gui.Button(u8'Удалить', {24, 50}, {90, 27}) then
-					table.remove(setting.reminder, del_rem)
-					imgui.CloseCurrentPopup()
-					save()
-				end
-				if gui.Button(u8'Отмена', {141, 50}, {90, 27}) then
-					imgui.CloseCurrentPopup()
-				end
-				imgui.EndChild()
-				imgui.EndPopup()
-			end
-			
-			imgui.Dummy(imgui.ImVec2(0, 23))
-		end
-	end
-	
-	imgui.EndChild()
+function hall.timers()
+    sh_timers.draw_page()
 end
 
-
 function hall.stat()
-	local color_ItemActive = imgui.ImVec4(0.20, 0.20, 0.20, 1.00)
-	local color_ItemHovered = imgui.ImVec4(0.24, 0.24, 0.24, 1.00)
-	if setting.cl == 'White' then
-		color_ItemActive = imgui.ImVec4(0.78, 0.78, 0.78, 1.00)
-		color_ItemHovered = imgui.ImVec4(0.83, 0.83, 0.83, 1.00)
-	end
-	
+    local pal=sh_ui.palette()
+    local color_ItemActive=pal.tab_item_active
+    local color_ItemHovered=pal.tab_item_hovered
+    
 	local function format_time(seconds)
 		local days = math.floor(seconds / 86400)
 		local hours = math.floor((seconds % 86400) / 3600)
@@ -16524,7 +19733,7 @@ function hall.stat()
 	imgui.PushFont(bold_font[1])
 	local calc_date = imgui.CalcTextSize(tostring(setting.stat.date_week[1]) .. u8', сегодня')
 	imgui.PopFont()
-	gui.Draw({24, 47}, {calc_date.x + 4, 5}, imgui.ImVec4(1.00, 0.58, 0.00, 1.00), 7, 15)
+	gui.Draw({24, 47}, {calc_date.x + 4, 5}, pal.stat_date, 7, 15)
 	gui.Text(26, 66, 'Чистый онлайн за день:', font[3])
 	gui.Text(26, 86, 'АФК за день:', font[3])
 	gui.Text(26, 106, 'Всего за день:', font[3])
@@ -16534,18 +19743,18 @@ function hall.stat()
 	
 	imgui.PushFont(font[3])
 	imgui.SetCursorPos(imgui.ImVec2(186, 66))
-	imgui.TextColoredRGB('{279643}' .. format_time(setting.stat.cl[1]))
+	imgui.TextColoredRGB(pal.stat_value_hex .. format_time(setting.stat.cl[1]))
 	imgui.SetCursorPos(imgui.ImVec2(116, 86))
-	imgui.TextColoredRGB('{279643}' .. format_time(setting.stat.afk[1]))
+	imgui.TextColoredRGB(pal.stat_value_hex .. format_time(setting.stat.afk[1]))
 	imgui.SetCursorPos(imgui.ImVec2(125, 106))
-	imgui.TextColoredRGB('{279643}' .. format_time(setting.stat.day[1]))
+	imgui.TextColoredRGB(pal.stat_value_hex .. format_time(setting.stat.day[1]))
 	
 	imgui.SetCursorPos(imgui.ImVec2(609, 66))
-	imgui.TextColoredRGB('{279643}' .. format_time(stat_ses.cl))
+	imgui.TextColoredRGB(pal.stat_value_hex .. format_time(stat_ses.cl))
 	imgui.SetCursorPos(imgui.ImVec2(539, 86))
-	imgui.TextColoredRGB('{279643}' .. format_time(stat_ses.afk))
+	imgui.TextColoredRGB(pal.stat_value_hex .. format_time(stat_ses.afk))
 	imgui.SetCursorPos(imgui.ImVec2(546, 106))
-	imgui.TextColoredRGB('{279643}' .. format_time(stat_ses.all))
+	imgui.TextColoredRGB(pal.stat_value_hex .. format_time(stat_ses.all))
 	imgui.PopFont()
 	
 	local y_pl = 0
@@ -16561,18 +19770,18 @@ function hall.stat()
 			local calc_dat = imgui.CalcTextSize(form_date)
 			imgui.PopFont()
 			gui.Draw({16, 142 + y_pl}, {808, 118}, cl.tab, 7, 15)
-			gui.Draw({24, 173 + y_pl}, {calc_dat.x + 4, 5}, imgui.ImVec4(1.00, 0.58, 0.00, 1.00), 7, 15)
+			gui.Draw({24, 173 + y_pl}, {calc_dat.x + 4, 5}, pal.stat_date, 7, 15)
 			gui.Text(26, 152 + y_pl, u8:decode(form_date), bold_font[1])
 			gui.Text(26, 192 + y_pl, 'Чистый онлайн за день:', font[3])
 			gui.Text(26, 212 + y_pl, 'АФК за день:', font[3])
 			gui.Text(26, 232 + y_pl, 'Всего за день:', font[3])
 			imgui.PushFont(font[3])
 			imgui.SetCursorPos(imgui.ImVec2(186, 192 + y_pl))
-			imgui.TextColoredRGB('{279643}' .. format_time(setting.stat.cl[i]))
+			imgui.TextColoredRGB(pal.stat_value_hex .. format_time(setting.stat.cl[i]))
 			imgui.SetCursorPos(imgui.ImVec2(116, 212 + y_pl))
-			imgui.TextColoredRGB('{279643}' .. format_time(setting.stat.afk[i]))
+			imgui.TextColoredRGB(pal.stat_value_hex .. format_time(setting.stat.afk[i]))
 			imgui.SetCursorPos(imgui.ImVec2(125, 232 + y_pl))
-			imgui.TextColoredRGB('{279643}' .. format_time(setting.stat.day[i]))
+			imgui.TextColoredRGB(pal.stat_value_hex .. format_time(setting.stat.day[i]))
 			imgui.PopFont()
 			
 			online_week = online_week + setting.stat.cl[i]
@@ -16584,12 +19793,13 @@ function hall.stat()
 	gui.Text(26, 172 + y_pl, 'Чистый онлайн за всё время:', font[3])
 	imgui.PushFont(font[3])
 	imgui.SetCursorPos(imgui.ImVec2(205, 152 + y_pl))
-	imgui.TextColoredRGB('{279643}' .. format_time(online_week))
+	imgui.TextColoredRGB(pal.stat_value_hex .. format_time(online_week))
 	imgui.SetCursorPos(imgui.ImVec2(223, 172 + y_pl))
-	imgui.TextColoredRGB('{279643}' .. format_time(setting.stat.all))
+	imgui.TextColoredRGB(pal.stat_value_hex .. format_time(setting.stat.all))
 	imgui.PopFont()
 	
-	imgui.Dummy(imgui.ImVec2(0, 23))
+    imgui.SetCursorPos(imgui.ImVec2(16,210+y_pl))
+    imgui.Dummy(imgui.ImVec2(0,12))
 
 	imgui.EndChild()
 end
@@ -16743,8 +19953,8 @@ function hall.music()
 	imgui.BeginChild(u8'Музыка', imgui.ImVec2(840, 369), false, imgui.WindowFlags.NoMove + imgui.WindowFlags.NoScrollWithMouse)
 	imgui.Scroller(u8'Музыка', img_step[1][0], img_duration[1][0], imgui.HoveredFlags.AllowWhenBlockedByActiveItem)
 	
-	local name_record = {'Record', 'Megamix', 'Party 24/7', 'Phonk', 'Гоп FM', 'Руки Вверх', 'Dupstep', 'Big Hits', 'Organic', 'Russian Hits'}
-	local name_radio = {'Европа Плюс', 'DFM', 'Шансон', 'Радио Дача', 'Дорожное', 'Маяк', 'Наше', 'LoFi Hip-Hop', 'Максимум', '90s Eurodance'}
+	local name_record = sh_ui.radio_names.record
+	local name_radio = sh_ui.radio_names.radio
 	local function DrawShadow(pos_draw, size_imvec2, col_shadow_imvec4, radius_draw, flag_draw, shadow_offset, shadow_steps)
 		imgui.SetCursorPos(imgui.ImVec2(0, 0))
 		local p = imgui.GetCursorScreenPos()
@@ -17883,18 +21093,7 @@ function hall.music()
 		imgui.SetCursorPos(imgui.ImVec2(0, 0))
 		local p_cursor_screen = imgui.GetCursorScreenPos()
 		local s_image = imgui.ImVec2(92, 92)
-		local record_link = {
-			[1] = 'https://radiorecord.hostingradio.ru/rr_main96.aacp',
-			[2] = 'http://radiorecord.hostingradio.ru/mix96.aacp',
-			[3] = 'http://radiorecord.hostingradio.ru/party96.aacp',
-			[4] = 'http://radiorecord.hostingradio.ru/phonk96.aacp',
-			[5] = 'http://radiorecord.hostingradio.ru/gop96.aacp',
-			[6] = 'http://radiorecord.hostingradio.ru/rv96.aacp',
-			[7] = 'http://radiorecord.hostingradio.ru/dub96.aacp',
-			[8] = 'http://radiorecord.hostingradio.ru/bighits96.aacp',
-			[9] = 'http://radiorecord.hostingradio.ru/organic96.aacp',
-			[10] = 'http://radiorecord.hostingradio.ru/russianhits96.aacp'
-		}
+		local record_link = sh_radio.links.record
 		for i = 0, 4 do
 			imgui.SetCursorPos(imgui.ImVec2(9 + (i * 137), 9))
 			if imgui.InvisibleButton(u8'##Включить радиостанцию рекорда' .. i, imgui.ImVec2(128, (height - 27) / 2)) then
@@ -17947,18 +21146,7 @@ function hall.music()
 		imgui.SetCursorPos(imgui.ImVec2(0, 0))
 		local p_cursor_screen = imgui.GetCursorScreenPos()
 		local s_image = imgui.ImVec2(92, 92)
-		local radio_link = {
-			[1] = 'https://ep128.hostingradio.ru:8030/ep128',
-			[2] = 'https://dfm.hostingradio.ru/dfm128.mp3',
-			[3] = 'https://chanson.hostingradio.ru:8041/chanson-uncensored128.mp3',
-			[4] = 'http://listen.vdfm.ru:8000/dacha',
-			[5] = 'http://dorognoe.hostingradio.ru:8000/dorognoe',
-			[6] = 'http://icecast.vgtrk.cdnvideo.ru/mayakfm_mp3_192kbps',
-			[7] = 'http://nashe1.hostingradio.ru/nashe-128.mp3',
-			[8] = 'http://node-33.zeno.fm/0r0xa792kwzuv?rj-ttl=5&rj-tok=AAABfMtdjJ4AtC1pGWo1_ohFMw',
-			[9] = 'https://maximum.hostingradio.ru/maximum128.mp3',
-			[10] = 'http://listen1.myradio24.com:9000/5967'
-		}
+		local radio_link = sh_radio.links.radio
 		for i = 0, 4 do
 			imgui.SetCursorPos(imgui.ImVec2(9 + (i * 137), 9))
 			if imgui.InvisibleButton(u8'##Включить радиостанцию' .. i, imgui.ImVec2(128, (height - 27) / 2)) then
@@ -18004,24 +21192,19 @@ function hall.music()
 		
 		imgui.EndChild()
 	elseif tab_music == 8 then
-		local mini_progress = gui.RevealProgress('music_mini_player', setting.mini_player)
-		gui.DrawBox({160, 16}, {664, 38 + 37 * mini_progress}, cl.tab, cl.line, 7, 15)
-		gui.DrawLine({160, 53}, {824, 53}, cl.line)
-
-		gui.Text(170, 26, 'Отображать мини-плеер на экране', font[3])
-		imgui.SetCursorPos(imgui.ImVec2(783, 21))
-		if gui.Switch(u8'##Отображать мини-плеер на экране', setting.mini_player) then
-			setting.mini_player = not setting.mini_player
-			save()
-		end
-
-		if gui.BeginReveal(mini_progress, 53, 37, 830) then
-			gui.Text(170, 64, 'Изменить местоположение окна', font[3])
-			if gui.Button(u8'Изменить...', {713, 60}, {100, 27}) then
-				mini_player_position()
-			end
-			gui.EndReveal()
-		end
+        local mini_progress=gui.RevealProgress('music_mini_player',setting.mini_player)
+        gui.DrawBox({160,16},{664,38+37*mini_progress},cl.tab,cl.line,7,15)
+        gui.DrawLine({160,53},{824,53},cl.line)
+        gui.Text(170,26,'Отображать мини-плеер на экране',font[3])
+        imgui.SetCursorPos(imgui.ImVec2(783,21))
+        if gui.Switch(u8'##Отображать мини-плеер на экране',setting.mini_player) then
+            setting.mini_player=not setting.mini_player;save()
+        end
+        if gui.BeginReveal(mini_progress,53,37,830) then
+            gui.Text(170,64,'Изменить местоположение окна',font[3])
+            if gui.Button(u8'Изменить...',{713,60},{100,27}) then mini_player_position() end
+            gui.EndReveal()
+        end
 		local ym_mode = setting.music_source == 'yandex'
 		local platform_name = ym_mode and 'Яндекс Музыка' or (setting.music_source == 'hitmoz' and 'Hitmoz' or 'Sefon.pro')
 		local platform_y = 110 - 37 * (1 - mini_progress)
@@ -18873,6 +22056,9 @@ local sh_browser_manager = nil
 local sh_browser_lock_owned = false
 local sh_browser_cursor_owned = false
 local sh_browser_input = {enabled = false, choosing_key = false}
+function sh_ui.browser_busy()
+    return sh_browser_input.enabled == true or sh_browser_input.close_pressed == true
+end
 
 function sh_browser_input.valid_key(key)
     return type(key) == 'number' and key % 1 == 0 and
@@ -18920,7 +22106,7 @@ end
 function sh_browser_input.release_controls()
     if sh_browser_cursor_owned then
         local mode = type(sampGetCursorMode) == 'function' and sampGetCursorMode() or 4
-        if mode == 4 and not windows.fast[0] then sampSetCursorMode(0) end
+        if mode == 4 and not windows.fast[0] and not windows.main[0] then sampSetCursorMode(0) end
         sh_browser_cursor_owned = false
     end
     if sh_browser_lock_owned then
@@ -19362,18 +22548,30 @@ function sh_browser_bootstrap.centered_text(text, y, face)
     if face then imgui.PopFont() end
 end
 
-function sh_browser_bootstrap.button(label, x, y, width)
+function sh_browser_bootstrap.button(label, x, y, width, accent)
+    local h = 40
     imgui.SetCursorPos(imgui.ImVec2(x, y))
-    imgui.PushStyleVarFloat(imgui.StyleVar.FrameRounding, 12)
-    imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(1, 1, 1, 1))
-    imgui.PushStyleColor(imgui.Col.Button, imgui.ImVec4(0.22, 0.38, 0.90, 1))
-    imgui.PushStyleColor(imgui.Col.ButtonHovered, imgui.ImVec4(0.30, 0.46, 0.97, 1))
-    imgui.PushStyleColor(imgui.Col.ButtonActive, imgui.ImVec4(0.17, 0.30, 0.78, 1))
+    local clicked = imgui.InvisibleButton(u8(label), imgui.ImVec2(width, h))
+    local hov, act = imgui.IsItemHovered(), imgui.IsItemActive()
+    local lum = 0.299 * cl.def.x + 0.587 * cl.def.y + 0.114 * cl.def.z
+    local on_acc = lum > 0.62 and imgui.ImVec4(0.08, 0.08, 0.09, 1) or imgui.ImVec4(1, 1, 1, 1)
+    local bg, fg, border
+    if accent then
+        bg = act and imgui.ImVec4(cl.def.x * 0.82, cl.def.y * 0.82, cl.def.z * 0.82, cl.def.w) or cl.def
+        fg = on_acc
+    else
+        bg = act and cl.def or cl.bg
+        fg = act and on_acc or cl.text
+        border = (hov or act) and cl.def or cl.line
+    end
+    gui.Draw({x, y}, {width, h}, bg, 5, 15)
+    if border then gui.DrawEmp({x, y}, {width, h}, border, 5, 15, 1) end
+    local text = u8((label:gsub('##.*', '')))
     if bold_font[1] then imgui.PushFont(bold_font[1]) end
-    local clicked = imgui.Button(u8(label), imgui.ImVec2(width, 44))
+    local sz = imgui.CalcTextSize(text)
+    imgui.SetCursorPos(imgui.ImVec2(x + (width - sz.x) / 2, y + (h - sz.y) / 2))
+    imgui.TextColored(fg, text)
     if bold_font[1] then imgui.PopFont() end
-    imgui.PopStyleColor(4)
-    imgui.PopStyleVar()
     return clicked
 end
 
@@ -19386,7 +22584,7 @@ function sh_browser_bootstrap.draw_cookie_intro()
     local x = (width - 2 * button_width - gap) / 2
 
     setup.centered_text('Сохранять куки браузера?', top, bold_font[3] or bold_font[1])
-    if setup.button('Да##BrowserCookiesIntroYes', x, top + 53, button_width) then
+        if setup.button('Да##BrowserCookiesIntroYes', x, top + 53, button_width, true) then
         setup.save_cookie_choice('yes')
     end
     if setup.button('Нет##BrowserCookiesIntroNo', x + button_width + gap, top + 53, button_width) then
@@ -19479,7 +22677,7 @@ function sh_browser_bootstrap.draw()
     end
 
     local button_width = math.min(228, width - 32)
-    if setup.button('Загрузить файлы##SHBrowserBootstrap', (width - button_width) / 2, top + 80, button_width) then
+    if setup.button('Загрузить файлы##SHBrowserBootstrap', (width - button_width) / 2, top + 80, button_width, true) then
         if manager then manager.install() else setup.start() end
     end
 end
@@ -19826,52 +23024,6 @@ function update_text_dep()
 	end
 end
 
-function getMonthName(monthNumber)
-	local months = {
-		'Январь', 'Февраль', 'Март', 'Апрель', 
-		'Май', 'Июнь', 'Июль', 'Август', 
-		'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'
-	}
-	
-	if monthNumber >= 1 and monthNumber <= 12 then
-		return months[monthNumber]
-	else
-		return '' 
-	end
-end
-
-function getMonthInfo(month, year)
-	if month < 1 or month > 12 then
-		error("Месяц должен быть в диапазоне от 1 до 12")
-	end
-	local daysInMonth = {
-		31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
-	}
-	local function isLeapYear(year)
-		return (year % 4 == 0 and year % 100 ~= 0) or (year % 400 == 0)
-	end
-	if isLeapYear(year) then
-		daysInMonth[2] = 29
-	end
-	local t = os.time({year = year, month = month, day = 1})
-	local weekday = tonumber(os.date("%w", t))
-	weekday = (weekday == 0) and 7 or weekday
-	local daysString = tonumber(daysInMonth[month])
-
-	return {weekday, daysString}
-end
-
-function get_today_date()
-	local current_time = os.date("*t")
-
-	local date_array = {
-		current_time.day,
-		current_time.month,
-		current_time.year
-	}
-
-	return date_array
-end
 local text_multilineBlock = imgui.new.char[512000]('')
 function new_action_popup()
 	if imgui.BeginPopupModal(u8'Добавление действия', null, imgui.WindowFlags.AlwaysAutoResize + imgui.WindowFlags.NoMove + imgui.WindowFlags.NoTitleBar) then
@@ -20405,6 +23557,40 @@ function cmd_edit(nm_cmd_edit, cmd_cur, apply_command)
 	return new_cmd_return
 end
 
+function sh_audit.apply_command_key(draft, key)
+    local command
+    for _, item in ipairs(cmd[1]) do
+        if item.UID == draft.UID then command = item; break end
+    end
+    local previous = command and command.key or {'', {}}
+    local own = #previous[2] > 0 and compare_array_disable_order(previous[2], key[2])
+    if #key[2] > 0 then
+        for _, registered in ipairs(all_keys) do
+            if compare_array_disable_order(registered, key[2]) and not own then
+                return nil, 'Key combination is already registered'
+            end
+        end
+        if rkeys.isHotKeyDefined(key[2]) and not own then
+            return nil, 'Key combination is already registered'
+        end
+    end
+    local assigned = deep_copy(key)
+    if not command then return assigned end
+    command.key = assigned
+    if not save_cmd() then command.key = previous; return nil end
+    if #previous[2] > 0 then
+        rkeys.unRegisterHotKey(previous[2])
+        for i = #all_keys, 1, -1 do
+            if compare_array_disable_order(all_keys[i], previous[2]) then table.remove(all_keys, i) end
+        end
+    end
+    if #assigned[2] > 0 then
+        rkeys.registerHotKey(assigned[2], 3, true, function(hotkey) on_hot_key(hotkey.keys) end)
+        table.insert(all_keys, assigned[2])
+    end
+    return deep_copy(assigned)
+end
+
 function key_edit(name_popup_key, key_cur, contextual)
 	local saved_keys = key_cur[2] or {}
 	local result
@@ -20551,7 +23737,7 @@ function key_edit(name_popup_key, key_cur, contextual)
 						key_cur[2] = current_key[2]
 						key_cur[1] = current_key[1]
 						table.insert(all_keys, current_key[2])
-						rkeys.registerHotKey(current_key[2], 3, true, function() on_hot_key(key_cur[2]) end)
+						rkeys.registerHotKey(current_key[2], 3, true, function(hotkey) on_hot_key(hotkey.keys) end)
 						lockPlayerControl(false)
 						edit_key = false
 						imgui.CloseCurrentPopup()
@@ -20630,7 +23816,14 @@ local function command_toolbar_label(x, icon, text)
 end
 
 win.main = imgui.OnFrame(
-	function() return windows.main[0] end,
+    function()
+        if win.main then win.main.HideCursor=not sh_ui.main_cursor_ready() end
+        return windows.main[0]
+    end,
+    function(main)
+        main.HideCursor=not sh_ui.main_cursor_ready()
+        sh_ui.main_cursor_mode(not main.HideCursor)
+    end,
 	function(main)
 		sh_modal_open = false
 		local coud = imgui.Cond.FirstUseEver
@@ -20656,12 +23849,7 @@ win.main = imgui.OnFrame(
 		imgui.Begin('Main', windows.main,  imgui.WindowFlags.NoCollapse + imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse + imgui.WindowFlags.NoResize)
 		bug_fix_input()
 		
-		if close_win_anim then
-			main.HideCursor = true
-		else
-			main.HideCursor = false
-		end
-		--> Основной фон и полигоны
+        main.HideCursor=not sh_ui.main_cursor_ready()
 		if setting.first_start then
 			local times = os.clock() * 2
 			draw_gradient_border(times, 0.9)
@@ -20676,51 +23864,53 @@ win.main = imgui.OnFrame(
 			local elapsed = os.clock() - winter_intro.t0
 			local a = math.min(1, elapsed / 0.5)
 			local width = imgui.GetWindowWidth()
-			local title = {'Вышло зимнее', 'оформление!'}
-			local title_width, title_y = 0, 87
+            local cw, ch = 480, 290
+            local cx, cy = (width - cw) * 0.5, 79
 
-			imgui.PushFont(bold_font[2])
-			for _, line in ipairs(title) do
-				local size = imgui.CalcTextSize(u8(line))
-				title_width = math.max(title_width, size.x)
-				imgui.SetCursorPos(imgui.ImVec2((width - size.x) * 0.5, title_y))
-				gui.TextGradient(line, 0.5, a)
-				title_y = title_y + size.y
-			end
-			imgui.PopFont()
+            gui.DrawBox({cx, cy}, {cw, ch}, cl.tab, cl.line, 7, 15)
 
-			imgui.PushFont(bold_font[1])
-			local question = u8'Хотите включить его?'
-			local question_size = imgui.CalcTextSize(question)
-			local question_y = title_y + 16
-			imgui.SetCursorPos(imgui.ImVec2((width - question_size.x) * 0.5, question_y))
-			imgui.TextColored(imgui.ImVec4(0.85, 0.90, 1.0, a), question)
+            local function center_text(text, y, font_text, col)
+                imgui.PushFont(font_text)
+                local size = imgui.CalcTextSize(u8(text))
+                imgui.PopFont()
+                imgui.PushStyleColor(imgui.Col.Text, col)
+                gui.Text((width - size.x) * 0.5, y, text, font_text)
+                imgui.PopStyleColor(1)
+                return size
+            end
 
-			local gap = 20
-			local bw, bh = (title_width - gap) * 0.5, 54
-			local bx = (width - title_width) * 0.5
-			local by = question_y + question_size.y + 22
+            local icon = fa.SNOWFLAKE or fa.STAR
+            imgui.PushFont(fa_font[5])
+            local icon_size = imgui.CalcTextSize(icon)
+            imgui.PopFont()
+            gui.FaText((width - icon_size.x) * 0.5, cy + 28, icon, fa_font[5], imgui.ImVec4(0.55, 0.80, 1.00, a))
 
-			imgui.SetCursorPos(imgui.ImVec2(bx, by))
-			imgui.PushStyleColor(imgui.Col.Button, imgui.ImVec4(0.15, 0.55, 0.30, 0.95 * a))
-			imgui.PushStyleColor(imgui.Col.ButtonHovered, imgui.ImVec4(0.20, 0.70, 0.40, a))
-			imgui.PushStyleColor(imgui.Col.ButtonActive, imgui.ImVec4(0.12, 0.45, 0.25, a))
-			imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(1, 1, 1, a))
-			if imgui.Button(u8'Да', imgui.ImVec2(bw, bh)) then
-				winter_intro_finish(true)
-			end
-			imgui.PopStyleColor(4)
+            local title = 'Зимнее оформление'
+            imgui.PushFont(bold_font[3])
+            local title_size = imgui.CalcTextSize(u8(title))
+            imgui.SetCursorPos(imgui.ImVec2((width - title_size.x) * 0.5, cy + 70))
+            gui.TextGradient(title, 0.5, a)
+            imgui.PopFont()
 
-			imgui.SetCursorPos(imgui.ImVec2(bx + bw + gap, by))
-			imgui.PushStyleColor(imgui.Col.Button, imgui.ImVec4(0.45, 0.18, 0.20, 0.95 * a))
-			imgui.PushStyleColor(imgui.Col.ButtonHovered, imgui.ImVec4(0.60, 0.25, 0.28, a))
-			imgui.PushStyleColor(imgui.Col.ButtonActive, imgui.ImVec4(0.35, 0.12, 0.15, a))
-			imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(1, 1, 1, a))
-			if imgui.Button(u8'Нет', imgui.ImVec2(bw, bh)) then
-				winter_intro_finish(false)
-			end
-			imgui.PopStyleColor(4)
-			imgui.PopFont()
+            local gray = imgui.ImVec4(0.50, 0.50, 0.50, a)
+            local text_y = cy + 70 + title_size.y + 14
+            center_text('Снег, гирлянды и сосульки в окне хелпера.', text_y, font[3], gray)
+            center_text('Хотите включить его?', text_y + 32, font[3], imgui.ImVec4(cl.text.x, cl.text.y, cl.text.z, a))
+
+            if a >= 1 then
+                local gap, bw, bh = 16, 200, 38
+                local bx = (width - (bw * 2 + gap)) * 0.5
+                local by = text_y + 74
+
+                if gui.Button(u8'Включить##Зимнее оформление', {bx, by}, {bw, bh}) then
+                    winter_intro_finish(true)
+                end
+                if gui.Button(u8'Не сейчас##Зимнее оформление', {bx + bw + gap, by}, {bw, bh}) then
+                    winter_intro_finish(false)
+                end
+
+                center_text('Можно изменить в настройках в любой момент.', cy + ch - 34, font[2], imgui.ImVec4(0.50, 0.50, 0.50, 0.70))
+            end
 
 		elseif setting.first_start then
 			winter.main_first()
@@ -20770,7 +23960,6 @@ win.main = imgui.OnFrame(
 					u8'Больница',
 					u8'Армия',
 					u8'Министерство Юстиции'
-					--u8'СМИ'
 				}
 				local vis_targ = 0
 
@@ -20781,7 +23970,6 @@ win.main = imgui.OnFrame(
 					elseif setting.org >= 1 and setting.org <= 4 then vis_targ = 5
 					elseif setting.org >= 7 and setting.org <= 8 then vis_targ = 6
 					elseif setting.org >= 11 and setting.org <= 15 then vis_targ = 7
-					elseif setting.org >= 11 and setting.org <= 13 then vis_targ = 8 
 				end
 
 				local new_targ = gui.LT_First_Start({300, 116}, {249, 173}, start_orgs, vis_targ, u8'Выбрать организацию')
@@ -20789,16 +23977,21 @@ win.main = imgui.OnFrame(
 				if new_targ ~= vis_targ then
 					hospital_spoiler[0] = (new_targ == 5)
 					army_spoiler[0] = (new_targ == 6)
-					--smi_spoiler[0] = (new_targ == 8)
 					police_spoiler[0] = (new_targ == 7)
 					if new_targ == 1 then setting.org = 5
+					sh_voice.refresh_auto_z(true)
 					elseif new_targ == 2 then setting.org = 6
+					sh_voice.refresh_auto_z(true)
 					elseif new_targ == 3 then setting.org = 9
+					sh_voice.refresh_auto_z(true)
 					elseif new_targ == 4 then setting.org = 10
+					sh_voice.refresh_auto_z(true)
 					elseif new_targ == 5 then setting.org = 1
+					sh_voice.refresh_auto_z(true)
 					elseif new_targ == 6 then setting.org = 7
+					sh_voice.refresh_auto_z(true)
 					elseif new_targ == 7 then setting.org = 11
-					elseif new_targ == 8 then setting.org = 11
+					sh_voice.refresh_auto_z(true)
 					end
 				end
 
@@ -20818,7 +24011,7 @@ win.main = imgui.OnFrame(
 				local police_icon = police_spoiler[0] and fa.CARET_LEFT or fa.CARET_RIGHT
 				gui.FaText(arrow_x, police_y, police_icon, fa_font[2])
 
--- Disabled media settings archived.
+
 
 				if hospital_spoiler[0] then
 					local hospital_cities = {u8'Больница Лос-Сантос', u8'Больница Сан-Фиерро', u8'Больница Лас-Вентурас', u8'Больница Джефферсон'}
@@ -20826,6 +24019,7 @@ win.main = imgui.OnFrame(
 					local new_hospital_selection = gui.LT_First_Start({560, 116 + ((5 - 1) * 25)}, {249, 98}, hospital_cities, visually_selected_hospital, u8'Выбрать больницу')
 					if new_hospital_selection ~= visually_selected_hospital then
 						setting.org = new_hospital_selection
+						sh_voice.refresh_auto_z(true)
 					end
 				end
 				if army_spoiler[0] then
@@ -20834,6 +24028,7 @@ win.main = imgui.OnFrame(
 					local new_army_selection = gui.LT_First_Start({560, 116 + ((6 - 1) * 25)}, {249, 47}, army_cities, visually_selected_army, u8'Выбрать армию')
 					if new_army_selection ~= visually_selected_army then
 						setting.org = new_army_selection + 6
+						sh_voice.refresh_auto_z(true)
 					end
 				end
 -- Disabled media settings archived.
@@ -20843,6 +24038,7 @@ win.main = imgui.OnFrame(
 					local new_police_selection = gui.LT_First_Start({560, 116 + ((7 - 1) * 25)}, {249, 125}, police_deps, visually_selected_police, u8'Выбрать департамент')
 					if new_police_selection ~= visually_selected_police then
 						setting.org = new_police_selection + 10
+						sh_voice.refresh_auto_z(true)
 					end
 				end
 			end
@@ -21092,7 +24288,7 @@ win.main = imgui.OnFrame(
 			elseif tab == 'sob' then
 				hall.sob()
 			elseif tab == 'reminder' then
-				hall.reminder()
+				hall.timers()
 			elseif tab == 'stat' then
 				hall.stat()
 			elseif tab == 'music' then
@@ -21111,6 +24307,7 @@ win.main = imgui.OnFrame(
 			imgui.PushFont(bold_font[1])
 			local calc = imgui.CalcTextSize(name_tab)
 			gui.Text((424 - calc.x / 2), 11, u8:decode(name_tab))
+
 			imgui.PopFont()
 			winter.main_front(tab, calc.x)
 			if tab == 'settings' then
@@ -21390,6 +24587,10 @@ win.main = imgui.OnFrame(
 					else
 						cmd[1][type_cmd] = candidate
 						if save_cmd() then
+                            if #candidate.key[2] > 0 and not rkeys.isHotKeyDefined(candidate.key[2]) then
+                                rkeys.registerHotKey(candidate.key[2], 3, true, function(hotkey) on_hot_key(hotkey.keys) end)
+                                table.insert(all_keys, candidate.key[2])
+                            end
 							if previous_name ~= '' and previous.enabled ~= false then
 								sampUnregisterChatCommand(previous_name)
 							end
@@ -22073,139 +25274,6 @@ win.main = imgui.OnFrame(
 				gui.FaText(797, 6, fa.PLUS, fa_font[4])
 				gui.Text(777, 22, 'Добавить')
 				imgui.PopStyleColor(1)
-			elseif not new_reminder and tab == 'reminder' then
-				imgui.SetCursorPos(imgui.ImVec2(772, 5))
-				if imgui.InvisibleButton(u8'##Добавить новое напоминание', imgui.ImVec2(65, 32)) then
-					new_reminder = true
-					edit_rem = nil
-					local bool_reminder_new = {
-						text = '',
-						year = tonumber(os.date('%Y')),
-						mon = tonumber(os.date('%m')),
-						day = tonumber(os.date('%d')),
-						min = tonumber(os.date('%M')),
-						hour = tonumber(os.date('%H')),
-						repeats = {false, false, false, false, false, false, false},
-						sound = true,
-						last_triggered_day = nil
-					}
-					new_rem = bool_reminder_new
-					last_child_y = {tonumber(os.date('%H')) * 60, tonumber(os.date('%M')) * 60}
-					start_child = {true, true}
-				end
-				
-				if imgui.IsItemActive() then
-					if an[20][1] < 0.45 then
-						an[20][1] = an[20][1] + (anim * 1)
-					end
-				elseif imgui.IsItemHovered() then
-					if an[20][1] < 0.45 then
-						an[20][1] = an[20][1] + (anim * 1)
-					end
-				else
-					if an[20][1] > 0 then
-						an[20][1] = an[20][1] - (anim * 1)
-					end
-				end
-				
-				if setting.cl == 'White' then
-					imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(0.50 - an[20][1], 0.50 - an[20][1], 0.50 - an[20][1], 1.00))
-				else
-					imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(0.50 + an[20][1], 0.50 + an[20][1], 0.50 + an[20][1], 1.00))
-				end
-				gui.FaText(797, 6, fa.PLUS, fa_font[4])
-				gui.Text(777, 22, 'Добавить')
-				imgui.PopStyleColor(1)
-			elseif new_reminder and tab == 'reminder' then
-				imgui.SetCursorPos(imgui.ImVec2(45, 5))
-				if imgui.InvisibleButton(u8'##Сохранить напоминание', imgui.ImVec2(64, 32)) then
-					if not new_rem or tostring(new_rem.text or ''):match('^%s*$') then
-						sampAddChatMessage('{FF6347}[SH] {FFFFFF}Введите текст напоминания.', -1)
-					else
-						local recurring = false
-						for k = 1, 7 do
-							if new_rem.repeats and new_rem.repeats[k] then
-								recurring = true
-								break
-							end
-						end
-						if not recurring then
-							local ok_time, target = pcall(os.time, {
-								year = tonumber(new_rem.year),
-								month = tonumber(new_rem.mon),
-								day = tonumber(new_rem.day),
-								hour = tonumber(new_rem.hour),
-								min = tonumber(new_rem.min)
-							})
-							if target then target = target - ((tonumber(setting.time_offset) or 0) * 3600) end
-							if not ok_time or not target or target <= os.time() then
-								local fixed = os.date('*t', os.time() + 60 + ((tonumber(setting.time_offset) or 0) * 3600))
-								new_rem.year = fixed.year
-								new_rem.mon = fixed.month
-								new_rem.day = fixed.day
-								new_rem.hour = fixed.hour
-								new_rem.min = fixed.min
-								debug_log('reminder time bumped to next minute')
-							end
-						end
-						new_reminder = false
-						if edit_rem then
-							setting.reminder[edit_rem] = new_rem
-							edit_rem = nil
-						else
-							table.insert(setting.reminder, 1, new_rem)
-						end
-						save()
-					end
-				end
-				if imgui.IsItemActive() then
-					if an[20][2] < 0.45 then
-						an[20][2] = an[20][2] + (anim * 1)
-					end
-				elseif imgui.IsItemHovered() then
-					if an[20][2] < 0.45 then
-						an[20][2] = an[20][2] + (anim * 1)
-					end
-				else
-					if an[20][2] > 0 then
-						an[20][2] = an[20][2] - (anim * 1)
-					end
-				end
-				if setting.cl == 'White' then
-					imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(0.50 - an[20][2], 0.50 - an[20][2], 0.50 - an[20][2], 1.00))
-				else
-					imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(0.50 + an[20][2], 0.50 + an[20][2], 0.50 + an[20][2], 1.00))
-				end
-				gui.FaText(70, 6, fa.FLOPPY_DISK, fa_font[4])
-				gui.Text(47, 22, 'Сохранить')
-				imgui.PopStyleColor(1)
-				
-				imgui.SetCursorPos(imgui.ImVec2(120, 5))
-				if imgui.InvisibleButton(u8'##Удалить напоминание', imgui.ImVec2(56, 32)) then
-					new_reminder = false
-					edit_rem = nil
-				end
-				if imgui.IsItemActive() then
-					if an[20][3] < 0.45 then
-						an[20][3] = an[20][3] + (anim * 1)
-					end
-				elseif imgui.IsItemHovered() then
-					if an[20][3] < 0.45 then
-						an[20][3] = an[20][3] + (anim * 1)
-					end
-				else
-					if an[20][3] > 0 then
-						an[20][3] = an[20][3] - (anim * 1)
-					end
-				end
-				if setting.cl == 'White' then
-					imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(0.50 - an[20][3], 0.50 - an[20][3], 0.50 - an[20][3], 1.00))
-				else
-					imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(0.50 + an[20][3], 0.50 + an[20][3], 0.50 + an[20][3], 1.00))
-				end
-				gui.FaText(140, 6, fa.TRASH, fa_font[4])
-				gui.Text(123, 22, 'Удалить')
-				imgui.PopStyleColor(1)
 			elseif tab == 'dep' then
 				imgui.SetCursorPos(imgui.ImVec2(772, 5))
 				if imgui.InvisibleButton(u8'##Перейти в настройки департамента', imgui.ImVec2(65, 32)) then
@@ -22487,7 +25555,7 @@ win.main = imgui.OnFrame(
 				cmd = {14, 638},
 				shpora = {15, 638},
 				sob = {17, 772},
-				reminder = {18, 700},
+				reminder = {18, 772},
 				music = {20, 772},
 				rp_zona = {21, 700},
 				actions = {22, 772},
@@ -22498,7 +25566,6 @@ win.main = imgui.OnFrame(
 				and not (tab == 'cmd' and (edit_tab_cmd or edit_all_cmd))
 				and not (tab == 'shpora' and (edit_tab_shpora or shp_edit_all[1]))
 				and not (tab == 'sob' and (edit_rp_q_sob or edit_rp_fit_sob))
-				and not (tab == 'reminder' and new_reminder)
 				and not (tab == 'rp_zona' and new_scene)
 			if show_tab_setting then
 				local settings_x = tab_setting_data[2]
@@ -22518,7 +25585,7 @@ win.main = imgui.OnFrame(
 				else
 					imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(0.50 + an[32], 0.50 + an[32], 0.50 + an[32], 1.00))
 				end
-				if tab_setting_data[1] == 14 or tab_setting_data[1] == 15 then
+				if tab_setting_data[1] == 14 or tab_setting_data[1] == 15 or tab_setting_data[1] == 18 then
 					command_toolbar_label(settings_x, fa.GEAR, 'Настройки')
 				else
 					gui.FaText(settings_x + 23, 6, fa.GEAR, fa_font[4])
@@ -22708,6 +25775,8 @@ function suui.clamp(v, a, b)
 	return v
 end
 
+sh_ui.ui = suui
+
 function suui.dt()
 	local d = anim or 0.016
 	if d > 0.05 then d = 0.05 end
@@ -22878,20 +25947,6 @@ function suui.parse_pen(p)
 end
 
 -- чистое название: без дублирующего кода в начале и без "(N)" в конце
-function suui.article_tip(article)
-	local parts = {tostring(article.text or '')}
-	if type(article.details) == 'string' and article.details ~= '' and article.details ~= parts[1] then
-		parts[#parts + 1] = article.details
-	end
-	if type(article.note) == 'string' and article.note ~= '' then parts[#parts + 1] = article.note end
-	if type(article.repeatRule) == 'string' then parts[#parts + 1] = article.repeatRule end
-	local text = table.concat(parts, '\n\n')
-	text = text:gsub('%s+%-%s+', ' '):gsub('%s+%-$', '')
-	text = text:gsub('%s+\226\128\148%s+', ' '):gsub('%s+\226\128\148$', '')
-	text = text:gsub('%s+\226\128\147%s+', ' '):gsub('%s+\226\128\147$', '')
-	return text
-end
-
 function suui.title(article)
 	local text = tostring(article.text or '')
 	local code = tostring(article.code or '')
@@ -23290,7 +26345,7 @@ win.smart_su = imgui.OnFrame(
 				for _, article in ipairs(articles) do
 					local ok = true
 					if query ~= '' then
-						local hay = suui.ulower(tostring(article.code or '') .. ' ' .. tostring(article.text or '') .. ' ' .. tostring(article.note or '') .. ' ' .. tostring(article.details or ''))
+						local hay = suui.ulower(tostring(article.code or '') .. ' ' .. tostring(article.text or ''))
 						ok = hay:find(query, 1, true) ~= nil
 					end
 					if ok then matches[#matches + 1] = article end
@@ -23414,8 +26469,6 @@ win.smart_su = imgui.OnFrame(
 								local star_txt
 								if selected_item then
 									star_txt = tostring(selected_item.stars)
-								elseif article.reference then
-									star_txt = u8'Справка'
 								elseif is_range then
 									star_txt = tostring(lo) .. '-' .. tostring(hi)
 								else
@@ -23440,8 +26493,8 @@ win.smart_su = imgui.OnFrame(
 								imgui.SetCursorPos(imgui.ImVec2(ttl_x, ap.y + 13))
 								imgui.Text(ttl_fit)
 								imgui.PopStyleColor(1)
-								if ahov then
-									imgui.SetTooltip('%s', suui.article_tip(article))
+								if ahov and cut then
+									imgui.SetTooltip('%s', tostring(article.text or ''))
 								end
 
 								-- панель выбора звёзд для диапазона
@@ -23539,7 +26592,6 @@ local tkui = {
 	init_done = false,
 	pc = setmetatable({}, {__mode = 'k'}),
 	tc = setmetatable({}, {__mode = 'k'}),
-	values = {},
 	tails = {
 		u8', нарушителю выписывается', u8' нарушителю выписывается',
 		u8', нарушитель предусматривается', u8' нарушитель предусматривается',
@@ -23558,7 +26610,6 @@ function tkui.reset()
 	tkui.last_total = 0
 	tkui.load_check = 0
 	tkui.init_done = false
-	tkui.values = {}
 end
 
 -- ---------- суммы ----------------------------------------------------------------
@@ -23616,14 +26667,6 @@ end
 -- разбор поля penalty (если пусто, берём сумму из скобок в конце текста)
 function tkui.parse_pen(p, text)
 	local s = tostring(p or '')
-	local low, high = s:match('^%s*([%d%.,]+)%s*%-%s*([%d%.,]+)%s*$')
-	if low and high then
-		low, high = tkui.digits(low), tkui.digits(high)
-		if low and high and low > 0 and high > 0 then
-			if low > high then low, high = high, low end
-			return {kind = low == high and 'fixed' or 'range', min = low, max = high, amounts = {low, high}}
-		end
-	end
 	local amounts = {}
 	for part in s:gmatch('[^|;/]+') do
 		local n = tkui.digits(part)
@@ -23646,7 +26689,6 @@ function tkui.parse_pen(p, text)
 	pen.max = amounts[#amounts]
 	if upto then
 		pen.kind = 'upto'
-		pen.min = 1
 		pen.presets = tkui.presets(pen.max)
 	elseif #amounts > 1 then
 		pen.kind = 'choice'
@@ -23659,21 +26701,7 @@ end
 function tkui.pen_of(article)
 	local pen = tkui.pc[article]
 	if not pen then
-		if article.customAmount == true then
-			pen = {kind = 'custom', min = tonumber(article.minAmount) or 1, max = 2147483647, amounts = {}, multiplier = tonumber(article.amountMultiplier) or 1}
-		else
-			pen = tkui.parse_pen(article.penalty, article.text)
-			if type(article.range) == 'table' and not article.upto then
-				local low, high = tonumber(article.range[1]), tonumber(article.range[2])
-				if low and high and low >= 1 and high >= low then
-					pen = {kind = low == high and 'fixed' or 'range', min = low, max = high, amounts = {low, high}}
-				end
-			end
-			local base = tonumber(article.repeatBase)
-			if base and base > 0 and pen.kind == 'fixed' and base == pen.max then
-				pen = {kind = 'choice', min = base, max = base * 2, amounts = {base, base * 2}, repeated = true}
-			end
-		end
+		pen = tkui.parse_pen(article.penalty, article.text)
 		tkui.pc[article] = pen
 	end
 	return pen
@@ -23704,91 +26732,6 @@ function tkui.title(article)
 	return t
 end
 
-function tkui.amount_from_input(pen, value)
-	if type(value) ~= 'number' or value ~= value or value < 1 or value ~= math.floor(value) then return nil end
-	local multiplier = pen.multiplier or 1
-	if multiplier < 1 then return nil end
-	return value * multiplier
-end
-
-function tkui.valid_amount(pen, amount)
-	if type(amount) ~= 'number' or amount ~= amount or amount < 1 or amount > 2147483647 or amount ~= math.floor(amount) then return false end
-	if pen.kind == 'choice' then
-		for _, value in ipairs(pen.amounts) do if amount == value then return true end end
-		return false
-	elseif pen.kind == 'fixed' then
-		return amount == pen.max
-	elseif pen.kind == 'range' or pen.kind == 'upto' or pen.kind == 'custom' then
-		if pen.kind == 'custom' and amount % (pen.multiplier or 1) ~= 0 then return false end
-		return amount >= (pen.min or 1) and amount <= pen.max
-	end
-	return false
-end
-
--- Keep the compact row; amount editing is confined to its existing picker panel.
-function tkui.draw_picker(article, key, pen, selected, x, y, width)
-	if pen.kind == 'choice' then
-		local bx = x
-		for _, value in ipairs(pen.amounts) do
-			imgui.SetCursorPos(imgui.ImVec2(bx, y))
-			local label = (pen.repeated and value == pen.max) and ('x2 ' .. tkui.short(value)) or tkui.short(value)
-			if imgui.Button(u8(label .. '##tk_choice_' .. key .. '_' .. value), imgui.ImVec2(86, 28)) then
-				tkui.set_sel(key, article, value)
-				tkui.picker = nil
-			end
-			if imgui.IsItemHovered() and pen.repeated and value == pen.max then
-				imgui.SetTooltip('%s', tostring(article.repeatRule or ''))
-			end
-			bx = bx + 92
-		end
-		if selected then
-			imgui.SetCursorPos(imgui.ImVec2(bx, y))
-			if imgui.Button(u8'Убрать##tk_choice_remove_' .. key, imgui.ImVec2(70, 28)) then
-				tkui.remove_sel(key)
-				tkui.picker = nil
-			end
-		end
-		return
-	end
-	local value = tkui.values[key]
-	if not value then
-		local initial = selected and selected.amount or pen.min or ((pen.kind == 'custom' or pen.kind == 'upto') and 1 or pen.max)
-		value = new.int(math.ceil(initial / (pen.multiplier or 1)))
-		tkui.values[key] = value
-	end
-	local right = x + width
-	imgui.SetCursorPos(imgui.ImVec2(x, y))
-	imgui.PushItemWidth(128)
-	imgui.InputInt('##tk_amount_' .. key, value, 0, 0)
-	imgui.PopItemWidth()
-	if pen.kind ~= 'custom' then
-		imgui.SetCursorPos(imgui.ImVec2(x + 138, y))
-		imgui.PushItemWidth(math.max(40, width - 304))
-		imgui.SliderInt('##tk_range_' .. key, value, pen.min or 1, pen.max, '%d $')
-		imgui.PopItemWidth()
-	else
-		local label = (pen.multiplier or 1) > 1 and 'Размер взятки' or ((article.minAmount or article.amountLabel) and 'Сумма штрафа' or 'Сумма отмывания')
-		suui.mtext(x + 138, y + 5, label)
-	end
-	imgui.SetCursorPos(imgui.ImVec2(right - 156, y))
-	if imgui.Button(u8'Выбрать##tk_apply_' .. key, imgui.ImVec2(78, 28)) then
-		local amount = tkui.amount_from_input(pen, value[0])
-		if tkui.valid_amount(pen, amount) then
-			tkui.set_sel(key, article, amount)
-			tkui.picker = nil
-		else
-			suui.notify('Укажите целую сумму в допустимом диапазоне.')
-		end
-	end
-	if selected then
-		imgui.SetCursorPos(imgui.ImVec2(right - 70, y))
-		if imgui.Button(u8'Убрать##tk_remove_' .. key, imgui.ImVec2(70, 28)) then
-			tkui.remove_sel(key)
-			tkui.picker = nil
-		end
-	end
-end
-
 -- ---------- выбор статей ---------------------------------------------------------
 function tkui.find_sel(key)
 	for i, s in ipairs(smartTicketState.selected) do
@@ -23806,7 +26749,7 @@ function tkui.recalc()
 end
 
 function tkui.set_sel(key, article, amount)
-	if not tkui.valid_amount(tkui.pen_of(article), amount) then return end
+	if not amount or amount < 1 then return end
 	local s = tkui.find_sel(key)
 	if s then
 		s.amount = amount
@@ -24102,7 +27045,7 @@ win.smart_ticket = imgui.OnFrame(
 				for n, article in ipairs(articles) do
 					local ok = true
 					if query ~= '' then
-						local hay = suui.ulower(tostring(article.code or '') .. ' ' .. tostring(article.text or '') .. ' ' .. tostring(article.note or '') .. ' ' .. tostring(article.details or ''))
+						local hay = suui.ulower(tostring(article.code or '') .. ' ' .. tostring(article.text or ''))
 						ok = hay:find(query, 1, true) ~= nil
 					end
 					if ok then matches[#matches + 1] = {a = article, key = index .. ':' .. n} end
@@ -24169,7 +27112,7 @@ win.smart_ticket = imgui.OnFrame(
 							local article, key = m.a, m.key
 							local code = tostring(article.code or '')
 							local pen = tkui.pen_of(article)
-							local has_panel = pen.kind == 'upto' or pen.kind == 'choice' or pen.kind == 'range' or pen.kind == 'custom'
+							local has_panel = pen.kind == 'upto' or pen.kind == 'choice'
 							local selected_item = tkui.find_sel(key)
 							local sk = suui.approach(tkui.selv, key, selected_item and 1 or 0, 8)
 							local picker = (tkui.picker == key)
@@ -24230,14 +27173,8 @@ win.smart_ticket = imgui.OnFrame(
 									pill_txt = tkui.fmt(selected_item.amount)
 								elseif pen.kind == 'fixed' then
 									pill_txt = tkui.fmt(pen.max)
-								elseif pen.kind == 'range' then
-									pill_txt = 'от ' .. tkui.short(pen.min) .. ' до ' .. tkui.short(pen.max) .. '$'
-								elseif pen.kind == 'custom' then
-									pill_txt = (tonumber(article.amountMultiplier) or 1) > 1 and (tostring(article.amountMultiplier) .. 'x размер взятки') or ((article.minAmount or article.amountLabel) and 'сумма штрафа' or 'сумма отмывания')
 								elseif pen.kind == 'upto' then
 									pill_txt = 'до ' .. tkui.short(pen.max) .. '$'
-								elseif pen.repeated then
-									pill_txt = tkui.short(pen.min) .. '$ / x2'
 								elseif pen.kind == 'choice' then
 									pill_txt = tkui.short(pen.amounts[1]) .. ' | ' .. tkui.short(pen.amounts[#pen.amounts]) .. '$'
 								else
@@ -24263,13 +27200,52 @@ win.smart_ticket = imgui.OnFrame(
 								imgui.SetCursorPos(imgui.ImVec2(ttl_x, ap.y + 13))
 								imgui.Text(ttl_fit)
 								imgui.PopStyleColor(1)
-								if ahov then
-									imgui.SetTooltip('%s', suui.article_tip(article))
+								if ahov and cut then
+									imgui.SetTooltip('%s', tostring(article.text or ''))
 								end
 
-								-- Amount range, custom amount or explicitly permitted alternatives.
-								if pk > 0.02 and has_panel and 46 * pk > 30 then
-									tkui.draw_picker(article, key, pen, selected_item, ap.x + slide + 16, ap.y + ROW_H - 2, RW - 32)
+								-- панель выбора суммы: варианты "A | B" или шаги от максимума для "до N"
+								if pk > 0.02 and has_panel then
+									local py = ap.y + ROW_H - 2
+									local ph = 46 * pk
+									if ph > 30 then
+										suui.mtext(ap.x + slide + 16, py + 5, 'Сумма:')
+										local opts = (pen.kind == 'choice') and pen.amounts or pen.presets
+										local bx0 = ap.x + slide + 80
+										for _, v in ipairs(opts) do
+											local on = selected_item and selected_item.amount == v
+											imgui.SetCursorPos(imgui.ImVec2(bx0, py))
+											if imgui.InvisibleButton(u8'##tk_pen' .. key .. '_' .. v, imgui.ImVec2(80, 28)) then
+												tkui.set_sel(key, article, v)
+												tkui.picker = nil
+											end
+											local bh = imgui.IsItemHovered()
+											local bk = suui.approach(tkui.hov, 'pb' .. key .. v, bh and 1 or 0, 10)
+											local fill = on and cl.def or suui.mix(cl.bg, cl.bg2, bk)
+											suui.box(bx0, py, 80, 28, suui.alpha(fill, pk), suui.alpha(suui.mix(cl.line, cl.def, math.max(bk, on and 1 or 0)), pk), 14)
+											gui.FaText(bx0 + 9, py + 6, fa.COINS, fa_font[2], suui.alpha(on and imgui.ImVec4(1, 1, 1, 1) or suui.gold(1), pk))
+											imgui.PushStyleColor(imgui.Col.Text, suui.alpha(on and imgui.ImVec4(1, 1, 1, 1) or cl.text, pk))
+											imgui.SetCursorPos(imgui.ImVec2(bx0 + 27, py + 5))
+											imgui.Text(u8(tkui.short(v)))
+											imgui.PopStyleColor(1)
+											bx0 = bx0 + 86
+										end
+										if selected_item then
+											imgui.SetCursorPos(imgui.ImVec2(bx0 + 6, py))
+											if imgui.InvisibleButton(u8'##tk_penrm' .. key, imgui.ImVec2(84, 28)) then
+												tkui.remove_sel(key)
+												tkui.picker = nil
+											end
+											local rh2 = imgui.IsItemHovered()
+											local rk = suui.approach(tkui.hov, 'prm' .. key, rh2 and 1 or 0, 10)
+											suui.box(bx0 + 6, py, 84, 28, suui.alpha(suui.mix(cl.bg, suui.alpha(RED, 0.3), rk), pk), suui.alpha(suui.mix(cl.line, RED, rk), pk), 14)
+											gui.FaText(bx0 + 16, py + 6, fa.TRASH, fa_font[2], suui.alpha(RED, pk))
+											imgui.PushStyleColor(imgui.Col.Text, suui.alpha(cl.text, pk))
+											imgui.SetCursorPos(imgui.ImVec2(bx0 + 36, py + 5))
+											imgui.Text(u8'Убрать')
+											imgui.PopStyleColor(1)
+										end
+									end
 								end
 
 								imgui.SetCursorPos(imgui.ImVec2(ap.x, ap.y + ROW_H + (46 * pk)))
@@ -24344,7 +27320,7 @@ win.shpora = imgui.OnFrame(
 
 win.reminder = imgui.OnFrame(
 	function()
-		if windows.reminder[0] and not scene_active then
+		if windows.reminder[0] and sh_reminders.visible() then
 			if reminder_sound_pending then
 				reminder_sound_pending = false
 				play_beep()
@@ -24361,7 +27337,7 @@ win.reminder = imgui.OnFrame(
 		gui.DrawLine({4, 38}, {354, 38}, cl.line)
 		winter.begin(358, 158)
 		imgui.SetCursorPos(imgui.ImVec2(11, 11))
-		if imgui.InvisibleButton(u8'##Закрыть окно напоминания', imgui.ImVec2(20, 20)) then
+		if imgui.InvisibleButton('##CloseFinishedTimer', imgui.ImVec2(20, 20)) then
 			windows.reminder[0] = false
 		end
 		if imgui.IsItemHovered() then
@@ -24371,14 +27347,14 @@ win.reminder = imgui.OnFrame(
 		end
 
 		imgui.PushFont(bold_font[1])
-		local calc_rem_title = imgui.CalcTextSize(u8('Напоминание'))
+		local calc_rem_title = imgui.CalcTextSize(u8('Таймер завершён'))
 		imgui.PopFont()
-		gui.Text(179 - (calc_rem_title.x / 2), 21 - (calc_rem_title.y / 2), 'Напоминание', bold_font[1])
+		gui.Text(179 - (calc_rem_title.x / 2), 21 - (calc_rem_title.y / 2), 'Таймер завершён', bold_font[1])
 		winter.small_front('reminder_win', 358, 158, calc_rem_title.x, 21)
 
 		local body_font = notify_font or bold_font[1]
 		imgui.SetCursorPos(imgui.ImVec2(15, 50))
-		imgui.BeginChild(u8'Текст напоминания', imgui.ImVec2(328, 100), false)
+		imgui.BeginChild('##FinishedTimerText', imgui.ImVec2(328, 100), false)
 		imgui.PushFont(body_font)
 		local wrapped_text, newline_count = wrapText(u8:decode(text_reminder), 34, 170)
 		local i_line = 0
@@ -24574,8 +27550,8 @@ win.mini_player = imgui.OnFrame(
 			end
 		end
 
-		local name_record = {'Record Dance', 'Megamix', 'Party 24/7', 'Phonk', 'Гоп FM', 'Руки Вверх', 'Dupstep', 'Big Hits', 'Organic', 'Russian Hits'}
-		local name_radio = {'Европа Плюс', 'DFM', 'Шансон', 'Радио Дача', 'Дорожное', 'Маяк', 'Наше', 'LoFi Hip-Hop', 'Максимум', '90s Eurodance'}
+		local name_record = sh_ui.radio_names.record
+		local name_radio = sh_ui.radio_names.radio
 		imgui.PushFont(font[3])
 		if play.tab == 'RECORD' then
 			imgui.PushStyleColor(imgui.Col.Text, text_color)
@@ -24947,6 +27923,7 @@ local function fast_org_key()
 	if o == 9 then return 'fire_department' end
 	if o == 10 then return 'jail' end
 	if o >= 11 and o <= 15 then return 'police' end
+    if o >= 16 and o <= 18 then return 'smi' end
 	return 'all'
 end
 
@@ -24979,6 +27956,12 @@ local function fast_builtin_command(cmd_name, allowed)
 end
 
 local function fast_section_defs()
+--> [SH-SMI]
+    if SMI.enabled() then
+        return {{id='smi', name='СМИ', icon='dot', cmds={'zd','go','expel'}},
+            {id='doc',name='Документы',icon='doc',cmds={'showpassrp','showmcrp','showlicrp','showworkrp'}}}
+    end
+--> [SH-SMI-End]
 	local government = fast_org_key() == 'government'
 	local documents = {'showpassrp', 'showmcrp', 'showlicrp', 'showworkrp', 'pass', 'mc', 'visa', 'lic', 'wed', 'givemilitary', 'giveplate'}
 	local duty = {'z', 'za', 'cam', 'mb', 'exp', 'agenda', 'freely', 'car', 'visit', 'uvalgos'}
@@ -25318,14 +28301,10 @@ function fast_draw_menu_settings(top)
 			fill = imgui.ImVec4(cl.bg.x, cl.bg.y, cl.bg.z, 0.4)
 			textc = imgui.ImVec4(cl.text.x, cl.text.y, cl.text.z, 0.35)
 			border = imgui.ImVec4(cl.line.x, cl.line.y, cl.line.z, 0.45)
-		elseif kind == 'go' then
-			fill = cl.def
-			textc = imgui.ImVec4(0.98, 0.98, 0.98, 1)
-			border = nil
 		elseif kind == 'danger' then
-			fill = imgui.ImVec4(0.42, 0.14, 0.16, down and 1 or (hot and 1 or 0.92))
-			textc = imgui.ImVec4(1, 0.9, 0.9, 1)
-			border = imgui.ImVec4(0.82, 0.28, 0.32, 1)
+			fill = down and imgui.ImVec4(0.55, 0.18, 0.20, 1) or cl.bg
+			textc = down and imgui.ImVec4(1, 0.95, 0.95, 1) or (hot and imgui.ImVec4(1, 0.55, 0.55, 1) or cl.text)
+			border = (hot or down) and imgui.ImVec4(0.82, 0.28, 0.32, 1) or cl.line
 		else
 			fill = down and cl.def or cl.bg
 			textc = down and imgui.ImVec4(0.98, 0.98, 0.98, 1) or cl.text
@@ -26004,6 +28983,10 @@ win.stat = imgui.OnFrame(
 		size_y_stat = size_y_stat + (setting.stat_on_screen.current_time and 21 or 0)
 		size_y_stat = size_y_stat + (setting.stat_on_screen.current_date and setting.stat_on_screen.current_time and 24 or setting.stat_on_screen.current_date and 8 or 0)
 		local num_stat = 0
+        if setting.stat_on_screen.norm and setting.stat_norm.enabled then
+            size_y_stat = size_y_stat + 7
+            num_stat = num_stat + 1
+        end
 		size_y_stat = size_y_stat + (setting.stat_on_screen.day and 7 or 0) + (setting.stat_on_screen.afk and 7 or 0) + (setting.stat_on_screen.all and 7 or 0) + (setting.stat_on_screen.ses_day and 7 or 0) + (setting.stat_on_screen.ses_afk and 7 or 0) + (setting.stat_on_screen.ses_all and 7 or 0)
 		num_stat = num_stat  + (setting.stat_on_screen.day and 1 or 0) + (setting.stat_on_screen.afk and 1 or 0) + (setting.stat_on_screen.all and 1 or 0) + (setting.stat_on_screen.ses_day and 1 or 0) + (setting.stat_on_screen.ses_afk and 1 or 0) + (setting.stat_on_screen.ses_all and 1 or 0)
 		if num_stat > 0 then
@@ -26014,29 +28997,6 @@ win.stat = imgui.OnFrame(
 		--[[if setting.stat_on_screen.current_time then
 			size_y_stat = size_y_stat + 21
 		end]]
-		local function format_custom_date()
-			local weekdays = {'Воскресенье', 'Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница', 'Суббота'}
-			local months = {'января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'}
-
-			local current_time = os.date('*t')
-			local weekday = weekdays[current_time.wday]
-			local month = months[current_time.month]
-			local day = current_time.day
-
-			return weekday .. ', ' .. day .. ' ' .. month
-		end
-		local function format_time(seconds)
-			local days = math.floor(seconds / 86400)
-			local hours = math.floor((seconds % 86400) / 3600)
-			local minutes = math.floor((seconds % 3600) / 60)
-			local secs = seconds % 60
-
-			if days > 0 then
-				return string.format('%02d д. %02d ч. %02d мин. %02d сек.', days, hours, minutes, secs)
-			else
-				return string.format('%02d ч. %02d мин. %02d сек.', hours, minutes, secs)
-			end
-		end
 		imgui.PushStyleVarFloat(imgui.StyleVar.Alpha, (setting.stat_on_screen.visible > 15) and setting.stat_on_screen.visible / 100 or 0.15)
 		imgui.SetNextWindowPos(imgui.ImVec2(setting.position_stat.x, setting.position_stat.y), imgui.Cond.Always, imgui.ImVec2(0.5, 0.5))
 		imgui.SetNextWindowSize(imgui.ImVec2(298, size_y_stat + 8))
@@ -26047,64 +29007,29 @@ win.stat = imgui.OnFrame(
 			change_pos_onstat = false 
 		end
 		
-		local pos_pl_stat = 0
-		if setting.stat_on_screen.current_time then
-			local time_format = os.date('%H:%M:%S')
-			imgui.PushFont(bold_font[3])
-			local calc_time = imgui.CalcTextSize(time_format)
-			imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(1.00, 1.00, 1.00, 1.00))
-			gui.Text(149 - (calc_time.x / 2), 16 + pos_pl_stat, time_format, bold_font[3])
-			imgui.PopStyleColor(1)
-			imgui.PopFont()
-			pos_pl_stat = 38
-		end
-		if setting.stat_on_screen.current_date then
-			local time_format = format_custom_date()
-			imgui.PushFont(bold_font[1])
-			local calc_date = imgui.CalcTextSize(u8(time_format))
-			imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(1.00, 1.00, 1.00, 1.00))
-			gui.Text(149 - (calc_date.x / 2), 16 + pos_pl_stat, time_format, bold_font[1])
-			imgui.PopStyleColor(1)
-			imgui.PopFont()
-			pos_pl_stat = pos_pl_stat + 26
-		end
-		if setting.stat_on_screen.day then
-			imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(1.00, 1.00, 1.00, 1.00))
-			gui.Text(20, 16 + pos_pl_stat, 'Чистый за день: ' .. format_time(setting.stat.cl[1]), font[3])
-			imgui.PopStyleColor(1)
-			pos_pl_stat = pos_pl_stat + 20
-		end
-		if setting.stat_on_screen.afk then
-			imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(1.00, 1.00, 1.00, 1.00))
-			gui.Text(20, 16 + pos_pl_stat, 'АФК за день: ' .. format_time(setting.stat.afk[1]), font[3])
-			imgui.PopStyleColor(1)
-			pos_pl_stat = pos_pl_stat + 20
-		end
-		if setting.stat_on_screen.all then
-			imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(1.00, 1.00, 1.00, 1.00))
-			gui.Text(20, 16 + pos_pl_stat, 'Всего за день: ' .. format_time(setting.stat.cl[1] + setting.stat.afk[1]), font[3])
-			imgui.PopStyleColor(1)
-			pos_pl_stat = pos_pl_stat + 20
-		end
-		if setting.stat_on_screen.ses_day then
-			imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(1.00, 1.00, 1.00, 1.00))
-			gui.Text(20, 16 + pos_pl_stat, 'Чистый за сессию: ' .. format_time(stat_ses.cl), font[3])
-			imgui.PopStyleColor(1)
-			pos_pl_stat = pos_pl_stat + 20
-		end
-		if setting.stat_on_screen.ses_afk then
-			imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(1.00, 1.00, 1.00, 1.00))
-			gui.Text(20, 16 + pos_pl_stat, 'АФК за сессию: ' .. format_time(stat_ses.afk), font[3])
-			imgui.PopStyleColor(1)
-			pos_pl_stat = pos_pl_stat + 20
-		end
-		if setting.stat_on_screen.ses_all then
-			imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(1.00, 1.00, 1.00, 1.00))
-			gui.Text(20, 16 + pos_pl_stat, 'Всего за сессию: ' .. format_time(stat_ses.all), font[3])
-			imgui.PopStyleColor(1)
-			pos_pl_stat = pos_pl_stat + 20
-		end
-		
+        local pos_pl_stat = 0
+        for _, row in ipairs(sh_ui.stat_rows()) do
+            local face = row.kind == 'time' and bold_font[3]
+                or row.kind == 'date' and bold_font[1] or font[3]
+            local x = 20
+            if row.kind ~= 'value' then
+                imgui.PushFont(face)
+                local size = imgui.CalcTextSize(u8(row.text))
+                imgui.PopFont()
+                x = 149 - size.x / 2
+            end
+            imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(1, 1, 1, 1))
+            gui.Text(x, 16 + pos_pl_stat, row.text, face)
+            imgui.PopStyleColor()
+            if row.kind == 'time' then
+                pos_pl_stat = 38
+            elseif row.kind == 'date' then
+                pos_pl_stat = pos_pl_stat + 26
+            else
+                pos_pl_stat = pos_pl_stat + 20
+            end
+        end
+
 		imgui.PopStyleVar(1)
 		imgui.End()
 	end
@@ -26420,7 +29345,7 @@ function start_other_cmd(cmd_func, arguments)
 		open_main()
 	else
 		local tab_open = {'cmd', 'shpora', 'dep', 'sob', 'reminder', 'stat', 'music', 'rp_zona', 'actions', 'help'}
-		local tab_name_open = {u8'Команды', u8'Шпаргалки', u8'Департамент', u8'Собеседование', u8'Напоминания', u8'Статистика онлайна', u8'Музыка', u8'РП зона', u8'Действия', u8'Браузер'}
+		local tab_name_open = {u8'Команды', u8'Шпаргалки', u8'Департамент', u8'Собеседование', u8'Таймеры', u8'Статистика онлайна', u8'Музыка', u8'РП зона', u8'Действия', u8'Браузер'}
 		for i = 1, #setting.command_tabs do
 			if setting.command_tabs[i] == cmd_func then
 				tab = tab_open[i]
@@ -26542,7 +29467,8 @@ function remove_old_org_commands(selected_org, unregister_commands)
 		cmd_defoult.army,
 		cmd_defoult.fire_department,
 		cmd_defoult.jail,
-		cmd_defoult.police
+		cmd_defoult.police,
+        cmd_defoult.smi
 	}
 	local selected = selected_org <= 4 and cmd_defoult.hospital
 		or selected_org == 5 and cmd_defoult.driving_school
@@ -26550,6 +29476,7 @@ function remove_old_org_commands(selected_org, unregister_commands)
 		or (selected_org == 7 or selected_org == 8) and cmd_defoult.army
 		or selected_org == 9 and cmd_defoult.fire_department
 		or selected_org == 10 and cmd_defoult.jail
+		or (selected_org >= 16 and selected_org <= 18) and cmd_defoult.smi
 		or cmd_defoult.police
 	local org_names, selected_names, common_names = {}, {}, {}
 	local org_labels = {}
@@ -27006,7 +29933,16 @@ function on_hot_key(id_pr_key)
 			for j = 1, #cmd[1] do
 				if #cmd[1][j].key[2] ~= 0 then
 					if pressed_key == tostring(table.concat(cmd[1][j].key[2], ' ')) and not edit_key then
-						cmd_start('', tostring(cmd[1][j].UID) .. cmd[1][j].cmd)
+						local command = cmd[1][j]
+						if command.enabled ~= false then
+							if #command.arg > 0 and command.cmd ~= '' then
+								sampSetChatInputEnabled(true)
+								sampSetChatInputText('/' .. command.cmd .. ' ')
+							else
+								cmd_start('', tostring(command.UID) .. command.cmd)
+							end
+						end
+						break
 					end
 				end
 			end
@@ -27039,7 +29975,7 @@ function on_hot_key(id_pr_key)
 			end
 		end
 		local tab_open = {'cmd', 'shpora', 'dep', 'sob', 'reminder', 'stat', 'music', 'rp_zona', 'actions', 'help'}
-		local tab_name_open = {u8'Команды', u8'Шпаргалки', u8'Департамент', u8'Собеседование', u8'Напоминания', u8'Статистика онлайна', u8'Музыка', u8'РП зона', u8'Действия', u8'Браузер'}
+		local tab_name_open = {u8'Команды', u8'Шпаргалки', u8'Департамент', u8'Собеседование', u8'Таймеры', u8'Статистика онлайна', u8'Музыка', u8'РП зона', u8'Действия', u8'Браузер'}
 		for j = 1, #setting.key_tabs do
 			if #setting.key_tabs[j][2] ~= 0 then
 				if pressed_key == tostring(table.concat(setting.key_tabs[j][2], ' ')) and not edit_key then
@@ -27157,7 +30093,7 @@ function element_order(order)
 		shpora = u8'Шпаргалки',
 		dep = u8'Департамент',
 		sob = u8'Собеседование',
-		reminder = u8'Напоминания',
+		reminder = u8'Таймеры',
 		stat = u8'Статистика онлайна',
 		music = u8'Музыка',
 		rp_zona = u8'РП зона',
@@ -27182,7 +30118,7 @@ function element_order(order)
 		elseif order[i] == 'sob' then
 			name_fa = fa.USER_PLUS
 		elseif order[i] == 'reminder' then
-			name_fa = fa.BELL
+			name_fa = fa.CLOCK
 		elseif order[i] == 'stat' then
 			name_fa = fa.CHART_SIMPLE
 		elseif order[i] == 'music' then
@@ -27299,7 +30235,7 @@ setmetatable(imgui.Scroller, {__call = function(self, id, step, duration, Hovere
 	end
 	if (table_move ~= '' or table_move_cmd ~= '') and not hovered_bool_not_child then
 		if id == u8'Суть вкладки главное' or id == u8'Папки команд' or id == u8'Шпаргалки' or id == u8'Собеседование' 
-		or id == u8'Напоминания' or id == u8'Статистика онлайна' or id == u8'Музыка' or id == u8'Лист найденных треков'
+		or id == u8'Таймеры' or id == u8'Статистика онлайна' or id == u8'Музыка' or id == u8'Лист найденных треков'
 		or id == u8'Лист добавленных треков' or id == u8'РП зона' or id == u8'Действия' or id == u8'Браузер'
 		or id == u8'Редактор отыгровок оружия' or id == u8'Информация об обновлении' or id == u8'Лицензионное соглашение' then 
 			HoveredFlags = HoveredFlags + imgui.HoveredFlags.RootAndChildWindows
@@ -28046,7 +30982,7 @@ function cmd_start(argument, cmd_name) --> Запуск команды
 					if license_request and not sh_auto_license.valid(license_request) then sampAddChatMessage('[SH]{FFFFFF} Выдача отменена: игрок или подключение изменились.', 0xFF5345) return end
 					local text = u8:decode(arg_and_var_and_tag_conv(v[2]))
 					if CMD.send_end_mes or i ~= #CMD.act then
-						sh_license.send(text)
+						SMI.send(text, CMD.cmd, delay)
 					else
 						local _, _, target = sh_license.command(text)
 						sampSetChatInputEnabled(true)
@@ -29004,7 +31940,7 @@ function sh_audit.members_request_start(manual)
 	if not setting.mb.func or not sampIsLocalPlayerSpawned() or sampIsDialogActive()
 		or members_wait.members or wanted_wait.checking or stroi.read_members or os.time() < list_schedule.after then return false end
 	local ip, port = sampGetCurrentServerAddress()
-	if tostring(ip) .. ':' .. tostring(port) == '80.66.82.147:7777' then
+	if s_na == 'VC' then
 		if manual then sampSendChat('/members') end
 		return false
 	end
@@ -29812,6 +32748,14 @@ function chat_log_add(mes)
 end
 
 function hook.onServerMessage(color_mes, mes)
+--> [SH-SMI]
+    if SMI.enabled() then
+        local plain = mes:gsub('{%x%x%x%x%x%x}', '')
+        if plain:find('^На обработку объявлений пришло ') or plain:find('^VIP объявление:') or plain:find('^Стандартное объявление:') then
+            sh_ui.notify('info','Новое объявление. /newsredak — открыть редактор.')
+        end
+    end
+--> [SH-SMI-End]
 	if sh_auto_license.message(mes) then return false end
 	local result, skip_log = chat_hook_server_message(color_mes, mes)
 	if result == false and not skip_log then chat_log_add(mes) end
@@ -30149,6 +33093,20 @@ local function sign_pick_open_city()
 	end)
 end
 function hook.onShowDialog(id, style, title, but_1, but_2, text, payload)
+--> [SH-SMI]
+    if SMI.skip_pending then
+        if SMI.enabled() and SMI.state.skip_dialog and setting.org == SMI.skip_org
+            and table.concat({sampGetCurrentServerAddress()}, ':') == SMI.skip_server
+            and sampIsLocalPlayerSpawned() and os.clock() <= SMI.skip_pending then
+            SMI.skip_pending, SMI.state.skip_dialog = nil, false
+            sampSendDialogResponse(id,0,0,'')
+            lua_thread.create(function() wait(100); if SMI.enabled() then sampSendChat('/newsredak') end end)
+            return false
+        end
+        SMI.skip_pending = nil
+    end
+    if SMI.dialog(id, style, title, text) == false then return false end
+--> [SH-SMI-End]
 	sh_audit.last_server_dialog = {id = id, style = style}
 	if sh_license.pending and sh_license.dialog(id, style, title, text) == false then return false end
 	do
@@ -30667,6 +33625,12 @@ function extractCommandArgument(text)
 end
 
 function hook.onSendCommand(cmd)
+--> [SH-SMI]
+    if SMI.enabled() and SMI.state.active and cmd:lower():match('^/?newsredak%s*$') then
+        sampAddChatMessage('[SH-SMI] Сначала завершите редактирование текущего объявления.', -1)
+        return false
+    end
+--> [SH-SMI-End]
 	local read = stroi and stroi.read_members
 	if read and cmd:match('^/?members%s*$') then
 		read.outgoing = true
@@ -30833,6 +33797,12 @@ function check_and_correct(variable)
 end
 
 function onWindowMessage(msg, wparam, lparam)
+    if msg==0x0007 or msg==0x0006 or msg==0x0051 then
+        sh_ui.input_sync_at=nil
+        if sh_ui.clock_hud then sh_ui.clock_hud.next_input=nil end
+    end
+    if sh_voice.editor_window_message(msg,wparam) then return end
+    sh_voice.on_message(msg,wparam)
     local browser_state = sh_browser_manager and sh_browser_manager.state
     if sh_browser_input.close_pressed and (msg == 0x201 or msg == 0x202 or msg == 0x203) then
         consumeWindowMessage(true, true, true)
@@ -31170,15 +34140,6 @@ function time()
 		return tbl
 	end
 
-	local function is_recurring(reminder)
-		if not reminder or not reminder.repeats then return false end
-		for _, repeats_today in ipairs(reminder.repeats) do
-			if repeats_today then
-				return true
-			end
-		end
-		return false
-	end
 
 	while true do
 		wait(1000)
@@ -31272,46 +34233,6 @@ function time()
 			end
 		end
 		
-		if sampGetGamestate() == 3 then
-			if #setting.reminder > 0 then
-				local now = os.time()
-				local full_day = os.date('%Y-%m-%d')
-				local h_min_date = os.date('%H:%M')
-				local legacy_day = os.date('%j')
-				local current_weekday = os.date('*t').wday
-				local today_week = (current_weekday == 1 and 7 or current_weekday - 1)
-
-				for i = #setting.reminder, 1, -1 do
-					local reminder = setting.reminder[i]
-					local one_time = not is_recurring(reminder)
-					local due
-					if one_time then
-						local ok, timestamp = pcall(os.time, {year = reminder.year, month = reminder.mon,
-							day = reminder.day, hour = reminder.hour, min = reminder.min, sec = 0})
-						if ok and timestamp then due = timestamp - ((tonumber(setting.time_offset) or 0) * 3600) end
-					end
-
-					if due and due <= now then
-						sh_reminders.push(reminder)
-						table.remove(setting.reminder, i)
-						save()
-					elseif not one_time then
-						local h_min_reminder = string.format('%02d:%02d', reminder.hour, reminder.min)
-						if h_min_date >= h_min_reminder and reminder.repeats[today_week] then
-							if reminder.last_triggered_day == legacy_day then
-								reminder.last_triggered_day = full_day
-								save()
-							elseif reminder.last_triggered_day ~= full_day then
-								reminder.last_triggered_day = full_day
-								sh_reminders.push(reminder)
-								save()
-							end
-						end
-					end
-				end
-			end
-		end
-		
 		if yesterday_date_parsed < today_date_parsed then
 			setting.stat.cl = shift_table(setting.stat.cl)
 			setting.stat.afk = shift_table(setting.stat.afk)
@@ -31337,6 +34258,8 @@ function time()
 				stat_ses.all = stat_ses.all + 1
 			end
 		end
+
+		sh_ui.norm_tick()
 
 		if time_dialog_nickname < 6 then
 			time_dialog_nickname = time_dialog_nickname + 1
@@ -31501,8 +34424,12 @@ function stroi.ord(n) --> "ко второму действию"
 end
 
 --> ---------- команды и клавиши ----------
-stroi.org_names = {'Больница Лос-Сантос', 'Больница Сан-Фиерро', 'Больница Лас-Вентурас', 'Больница Джефферсон', 'Центр Лицензирования', 'Правительство', 'Армия Лос-Сантос', 'Армия Сан-Фиерро', 'Пожарный департамент', 'Тюрьма строгого режима', 'Полиция Лос-Сантос', 'Полиция Лас-Вентурас', 'Полиция Сан-Фиерро', 'Полиция Рэд-Каунти', 'ФБР'}
-stroi.org_short = {'ЛСМЦ', 'СФМЦ', 'ЛВМЦ', 'Джефферсон', 'ЦЛ', 'Правительство', 'Армия ЛС', 'Армия СФ', 'Пожарные', 'Тюрьма', 'ЛСПД', 'ЛВПД', 'СФПД', 'РКПД', 'ФБР'}
+--> [SH-SMI]
+stroi.org_names = {'Больница Лос-Сантос', 'Больница Сан-Фиерро', 'Больница Лас-Вентурас', 'Больница Джефферсон', 'Центр Лицензирования', 'Правительство', 'Армия Лос-Сантос', 'Армия Сан-Фиерро', 'Пожарный департамент', 'Тюрьма строгого режима', 'Полиция Лос-Сантос', 'Полиция Лас-Вентурас', 'Полиция Сан-Фиерро', 'Полиция Рэд-Каунти', 'ФБР', 'Радиостанция Лос-Сантос', 'Радиостанция Лас-Вентурас', 'Радиостанция Сан-Фиерро'}
+--> [SH-SMI-End]
+--> [SH-SMI]
+stroi.org_short = {'ЛСМЦ', 'СФМЦ', 'ЛВМЦ', 'Джефферсон', 'ЦЛ', 'Правительство', 'Армия ЛС', 'Армия СФ', 'Пожарные', 'Тюрьма', 'ЛСПД', 'ЛВПД', 'СФПД', 'РКПД', 'ФБР', 'СМИ ЛС', 'СМИ ЛВ', 'СМИ СФ'}
+--> [SH-SMI-End]
 
 function stroi.leader() return (tonumber(setting.rank) or 0) >= 9 end
 
@@ -32328,10 +35255,39 @@ function stroi.fit(s, f, maxw) --> обрезка UTF-8 строки по ширине
 	return '...'
 end
 
-function stroi.ico(cx, cy, glyph, fidx, col) --> иконка по центру точки
+stroi.glyph_cache = {}
+function stroi.glyph_box(glyph, fidx)
+	local key = fidx .. ':' .. glyph
+	local c = stroi.glyph_cache[key]
+	if c ~= nil then return c or nil end
+	local ok, cx, cy = pcall(function()
+		local b1, b2, b3 = glyph:byte(1, 3)
+		local cp
+		if b3 then cp = (b1 - 0xE0) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80)
+		elseif b2 then cp = (b1 - 0xC0) * 64 + (b2 - 0x80)
+		else cp = b1 end
+		local g = fa_font[fidx]:FindGlyph(cp)
+		return (g.X0 + g.X1) / 2, (g.Y0 + g.Y1) / 2
+	end)
+	if ok and cx then
+		stroi.glyph_cache[key] = {cx, cy}
+		return stroi.glyph_cache[key]
+	end
+	stroi.glyph_cache[key] = false
+	return nil
+end
+
+function stroi.ico(cx, cy, glyph, fidx, col)
 	imgui.PushFont(fa_font[fidx])
-	local sz = imgui.CalcTextSize(glyph)
-	imgui.SetCursorPos(imgui.ImVec2(cx - sz.x / 2, cy - sz.y / 2))
+	local box = stroi.glyph_box(glyph, fidx)
+	local px, py
+	if box then
+		px, py = cx - box[1], cy - box[2]
+	else
+		local sz = imgui.CalcTextSize(glyph)
+		px, py = cx - sz.x / 2, cy - sz.y / 2
+	end
+	imgui.SetCursorPos(imgui.ImVec2(px, py))
 	if col then imgui.TextColored(col, glyph) else imgui.Text(glyph) end
 	imgui.PopFont()
 end
@@ -32363,14 +35319,15 @@ function stroi.btn(id, x, y, w, h, label, glyph, kind, disabled)
 	if bg.w > 0.01 then gui.Draw({x, y}, {w, h}, bg, 5, 15) end
 	if border then gui.DrawEmp({x, y}, {w, h}, border, 5, 15, 1) end
 	local cy = y + h / 2
+	local ty = cy - imgui.CalcTextSize(u8'Ag').y / 2 + (id=='add_formation' and 0 or 1)
 	if label and glyph then
 		local gw = stroi.tw(glyph, fa_font[3])
 		local lw = stroi.tw(u8(label), nil)
 		local sx0 = x + (w - (gw + 8 + lw)) / 2
 		stroi.ico(sx0 + gw / 2, cy, glyph, 3, fg)
-		stroi.tu(sx0 + gw + 8, cy - 9, u8(label), nil, fg)
+		stroi.tu(sx0 + gw + 8, ty, u8(label), nil, fg)
 	elseif label then
-		stroi.ctext(x + w / 2, cy - 9, u8(label), nil, fg)
+		stroi.ctext(x + w / 2, ty, u8(label), nil, fg)
 	elseif glyph then
 		stroi.ico(x + w / 2, cy, glyph, 3, fg)
 	end
@@ -32422,7 +35379,8 @@ function stroi.card(idx, f, y, W) --> карточка строя; true - строй удалён
 	local x, cw, ch = 12, W - 16, 74
 	local muted = imgui.ImVec4(0.50, 0.50, 0.50, 0.90)
 	local is_run = run.active and run.id == f.id
-	gui.DrawBox({x, y}, {cw, ch}, cl.tab, is_run and stroi.alpha(cl.def, 0.75) or cl.line, 8, 15)
+	gui.Draw({x, y}, {cw, ch}, cl.tab, 8, 15)
+	gui.DrawEmp({x, y}, {cw, ch}, is_run and stroi.alpha(cl.def, 0.75) or cl.line, 8, 15, 1)
 	gui.Draw({x, y + 14}, {4, ch - 28}, cl.def, 2, 15)
 	gui.DrawCircle({x + 38, y + ch / 2}, 19, stroi.alpha(cl.def, 0.16))
 	stroi.ico(x + 38, y + ch / 2, fa.USERS, 4, stroi.acc_text())
@@ -32466,7 +35424,7 @@ function stroi.draw_list(W, H)
 	local s, ui = stroi.cfg(), stroi.ui
 	local muted = imgui.ImVec4(0.50, 0.50, 0.50, 0.90)
 	if #s.list == 0 then
-		local cx, cy = W / 2, (H + 63) / 2
+		local cx, cy = 309, (H + 99) / 2
 		imgui.SetCursorPos(imgui.ImVec2(cx - 38, cy - 98))
 		local clicked = imgui.InvisibleButton(u8'##stroi_empty_add', imgui.ImVec2(76, 76))
 		local hov = imgui.IsItemHovered()
@@ -32477,8 +35435,8 @@ function stroi.draw_list(W, H)
 		stroi.ctext(cx, cy + 44, u8'Нажмите + чтобы создать новые настройки', nil, muted)
 		return
 	end
-	imgui.SetCursorPos(imgui.ImVec2(4, 63))
-	imgui.BeginChild(u8'##stroi_list', imgui.ImVec2(W + 12, H - 75), false, imgui.WindowFlags.NoMove + imgui.WindowFlags.NoScrollWithMouse)
+	imgui.SetCursorPos(imgui.ImVec2(4, 99))
+	imgui.BeginChild(u8'##stroi_list', imgui.ImVec2(W + 12, H - 111), false, imgui.WindowFlags.NoMove + imgui.WindowFlags.NoScrollWithMouse)
 	imgui.Scroller(u8'Список строёв', img_step[1][0], img_duration[1][0])
 	local y = 12
 	for idx, f in ipairs(s.list) do
@@ -32499,58 +35457,50 @@ function stroi.draw_edit(W, H)
 	local f = stroi.find(ui.id)
 	if not f then ui.screen = 'list' return end
 	local muted = imgui.ImVec4(0.50, 0.50, 0.50, 0.90)
-	local PH = H - 52 - 62
-	local timeline_width = W - 280
+	local TOP, PHH = 48, 104
+	local PH = H - TOP - 62
+	local timeline_width = W - 32
 	local action_width = timeline_width - 60
-	--> левая панель
-	gui.DrawBox({16, 52}, {240, PH}, cl.tab, cl.line, 8, 15)
-	stroi.tu(30, 64, u8'Название', bold_font[4], muted)
-	local nm = gui.InputText({30, 92}, 206, f.name, u8'stroi_name' .. f.id, 40, u8'Например: Тренировка')
+
+	--> правая часть: цепочка действий и таймеров
+	local AH, TH = 144, 82
+	local n = #f.actions
+	local open_cmd, open_key = false, false
+	imgui.SetCursorPos(imgui.ImVec2(16, TOP))
+	imgui.BeginChild(u8'##stroi_timeline', imgui.ImVec2(timeline_width, PH), false, imgui.WindowFlags.NoMove + imgui.WindowFlags.NoScrollWithMouse)
+	imgui.Scroller(u8'Действия строя', img_step[1][0], img_duration[1][0], imgui.HoveredFlags.AllowWhenBlockedByActiveItem + imgui.HoveredFlags.ChildWindows)
+	local HX, HW = 2, timeline_width - 18
+	local LW = math.floor(HW * 0.60)
+	local RX = HX + LW + 10
+	local RW = HW - LW - 10
+	local RH, CW = 34, 170
+	gui.DrawBox({HX, 2}, {LW, RH * 3}, cl.tab, cl.line, 8, 15)
+	gui.DrawBox({RX, 2}, {RW, RH * 3}, cl.tab, cl.line, 8, 15)
+	gui.DrawLine({HX + 10, 2 + RH}, {HX + LW - 10, 2 + RH}, cl.line)
+	gui.DrawLine({HX + 10, 2 + RH * 2}, {HX + LW - 10, 2 + RH * 2}, cl.line)
+	gui.DrawLine({RX + 10, 2 + RH}, {RX + RW - 10, 2 + RH}, cl.line)
+	stroi.tu(HX + 14, 10, u8'Название')
+		local nm = gui.InputText({HX + LW - 12 - CW + 5, 13}, CW - 14, f.name, u8'stroi_name' .. f.id, 40, u8'Например: Тренировка')
 	if nm ~= f.name then f.name = nm stroi.touch() end
-	gui.DrawLine({30, 120}, {242, 120}, cl.line)
-	stroi.tu(30, 130, u8'Команда запуска', bold_font[4], muted)
-	stroi.tu(30, 152, f.cmd ~= '' and ('/' .. f.cmd) or u8'Не назначена', nil, (f.cmd == '') and muted or nil)
-	if stroi.btn('cmd', 150, 146, 92, 28, 'Изменить...', nil, 'soft') then
+	stroi.tu(HX + 14, 2 + RH + 8, u8'Команда запуска')
+	if stroi.btn('cmd', HX + LW - 12 - CW, 2 + RH + 4, CW, 26, (f.cmd ~= '' and ('/' .. f.cmd) or 'Назначить...'), nil, 'soft') then
 		lockPlayerControl(true)
 		edit_cmd = true
 		cur_cmd = f.cmd
 		new_cmd = f.cmd
-		imgui.OpenPopup(u8'Строй: команда')
+		open_cmd = true
 	end
-	gui.DrawLine({30, 184}, {242, 184}, cl.line)
-	stroi.tu(30, 194, u8'Клавиша запуска', bold_font[4], muted)
-	stroi.tu(30, 216, f.key[1] ~= '' and stroi.fit(f.key[1], nil, 112) or u8'Не назначена', nil, (f.key[1] == '') and muted or nil)
-	if stroi.btn('key', 150, 210, 92, 28, 'Изменить...', nil, 'soft') then
+	stroi.tu(HX + 14, 2 + RH * 2 + 8, u8'Клавиша запуска')
+	if stroi.btn('key', HX + LW - 12 - CW, 2 + RH * 2 + 4, CW, 26, (f.key[1] ~= '' and f.key[1] or 'Назначить...'), nil, 'soft') then
 		current_key = {'', {}}
 		key_bool_cur = f.key[2]
 		lockPlayerControl(true)
 		edit_key = true
-		imgui.OpenPopup(u8'Строй: клавиша')
+		open_key = true
 	end
-	gui.DrawLine({30, 248}, {242, 248}, cl.line)
-	stroi.tu(30, 258, u8'Мини-меню на экране', bold_font[4], muted)
-	if stroi.btn('move', 30, 274, 212, 28, 'Переместить...', fa.UP_DOWN_LEFT_RIGHT, 'soft') then stroi.move_mode() end
-	--> окна назначения команды / клавиши
-	if edit_cmd then
-		local r = cmd_edit(u8'Строй: команда', cur_cmd)
-		if r ~= nil then
-			f.cmd = r
-			if r ~= '' then stroi.reg_cmd(f) end
-			save()
-		end
-	end
-	local kr = key_edit(u8'Строй: клавиша', f.key)
-	if kr[1] then
-		f.key = kr[2]
-		save()
-	end
-	--> правая часть: цепочка действий и таймеров
-	local AH, TH = 144, 82
-	local n = #f.actions
-	imgui.SetCursorPos(imgui.ImVec2(268, 52))
-	imgui.BeginChild(u8'##stroi_timeline', imgui.ImVec2(timeline_width, PH), false, imgui.WindowFlags.NoMove + imgui.WindowFlags.NoScrollWithMouse)
-	imgui.Scroller(u8'Действия строя', img_step[1][0], img_duration[1][0])
-	local y0 = 2
+	stroi.tu(RX + 14, 10, u8'Мини-меню на экране')
+	if stroi.btn('move', RX + 12, 2 + RH + 19, RW - 24, 30, 'Переместить', fa.UP_DOWN_LEFT_RIGHT, 'soft') then stroi.move_mode() end
+	local y0 = PHH + 12
 	if n > 1 then
 		gui.DrawLine({24, y0 + 22}, {24, y0 + (n - 1) * (AH + TH + 16) + 22}, stroi.alpha(cl.def, 0.35), 2)
 	end
@@ -32646,6 +35596,23 @@ function stroi.draw_edit(W, H)
 		ui.scroll_end = false
 	end
 	imgui.EndChild()
+
+	if open_cmd then imgui.OpenPopup(u8'Строй: команда') end
+	if open_key then imgui.OpenPopup(u8'Строй: клавиша') end
+	if edit_cmd then
+		local r = cmd_edit(u8'Строй: команда', cur_cmd)
+		if r ~= nil then
+			f.cmd = r
+			if r ~= '' then stroi.reg_cmd(f) end
+			save()
+		end
+	end
+	local kr = key_edit(u8'Строй: клавиша', f.key)
+	if kr[1] then
+		f.key = kr[2]
+		save()
+	end
+
 	--> нижняя панель
 	gui.DrawLine({4, H - 56}, {W - 4, H - 56}, cl.line)
 	if stroi.btn('test', 16, H - 46, 170, 34, 'Запустить строй', fa.PLAY, 'soft', stroi.run.active) then stroi.start(f.id) end
@@ -32879,6 +35846,152 @@ function stroi.draw_roster(W, H)
 end
 
 --> ---------- главное окно /stroi ----------
+function stroi.continue_editor()
+	if imgui.BeginPopupModal(u8'Изменить клавишу продолжения команды', null, imgui.WindowFlags.AlwaysAutoResize + imgui.WindowFlags.NoMove + imgui.WindowFlags.NoTitleBar) then
+		if imgui.IsKeyPressed(27, false) then imgui.CloseCurrentPopup() end
+		imgui.SetCursorPos(imgui.ImVec2(10, 10))
+		if imgui.InvisibleButton(u8'##Закрыть окно КПК', imgui.ImVec2(16, 16)) then
+			lockPlayerControl(false)
+			edit_key = false
+			imgui.CloseCurrentPopup()
+		end
+		imgui.SetCursorPos(imgui.ImVec2(16, 16))
+		local p = imgui.GetCursorScreenPos()
+		if imgui.IsItemHovered() then
+			imgui.GetWindowDrawList():AddCircleFilled(imgui.ImVec2(p.x - 0.4, p.y - 0.2), 7, imgui.GetColorU32Vec4(imgui.ImVec4(0.98, 0.32, 0.38 ,1.00)), 60)
+		else
+			imgui.GetWindowDrawList():AddCircleFilled(imgui.ImVec2(p.x - 0.4, p.y - 0.2), 7, imgui.GetColorU32Vec4(imgui.ImVec4(0.98, 0.42, 0.38 ,1.00)), 60)
+		end
+		imgui.SetCursorPos(imgui.ImVec2(10, 40))
+		imgui.BeginChild(u8'Назначение клавиши активации КПК', imgui.ImVec2(390, 181), false, imgui.WindowFlags.NoScrollbar)
+		
+		imgui.PushFont(font[3])
+		imgui.SetCursorPos(imgui.ImVec2(10, 0))
+		imgui.Text(u8'Нажмите на необходимую клавишу или комбинацию')
+		imgui.SetCursorPos(imgui.ImVec2(10, 25))
+		imgui.Text(u8'Текущая команда:')
+		imgui.SetCursorPos(imgui.ImVec2(135, 25))
+		if #enter_key == 0 then
+			imgui.TextColored(imgui.ImVec4(0.90, 0.22, 0.22 ,1.00), u8'Отсутствует')
+		else
+			local all_key = {}
+			for i = 1, #enter_key do
+				table.insert(all_key, vkeys.id_to_name(enter_key[i]))
+			end
+			imgui.TextColored(imgui.ImVec4(0.90, 0.63, 0.22 ,1.00), table.concat(all_key, ' + '))
+		end
+		imgui.PopFont()
+		gui.DrawLine({0, 50}, {381, 50}, cl.line)
+		
+		if imgui.IsMouseClicked(0) then
+			lua_thread.create(function()
+				wait(500)
+				setVirtualKeyDown(3, true)
+				wait(0)
+				setVirtualKeyDown(3, false)
+			end)
+		end
+		local currently_pressed_keys = rkeys.getKeys(true)
+		local pr_key_num = {13}
+		local pr_key_name = {u8'Enter'}
+		if #currently_pressed_keys ~= 0 then
+			local stop_hot = false
+			for i = 1, #currently_pressed_keys do
+				local parts = {}
+				for part in currently_pressed_keys[i]:gmatch('[^:]+') do
+					table.insert(parts, part)
+				end
+				if currently_pressed_keys[i] ~= u8'1:ЛКМ' and currently_pressed_keys[i] ~= '145:Scrol Lock' 
+				and currently_pressed_keys[i] ~= u8'2:ПКМ' then
+					pr_key_num[1] = tonumber(parts[1])
+					pr_key_name[1] = parts[2]
+				else
+					stop_hot = true
+				end
+			end
+			if not stop_key_move and not stop_hot then
+				if current_key == {u8'Enter', {13}} then end
+				current_key[1] = table.concat(pr_key_name, ' + ')
+				
+				current_key[2] = pr_key_num
+				stop_key_move = true
+				lua_thread.create(function()
+					wait(250)
+					stop_key_move = false
+				end)
+			end
+		end
+		if current_key[1] == nil then
+			current_key[1] = u8''
+		end
+		if current_key[1] ~= u8'Такая комбинация уже существует' then
+			imgui.PushFont(bold_font[3])
+			local calc = imgui.CalcTextSize(current_key[1])
+			imgui.SetCursorPos(imgui.ImVec2(195 - calc.x / 2, 80))
+			if calc.x >= 385 then
+				imgui.PopFont()
+				imgui.PushFont(font[3])
+				calc = imgui.CalcTextSize(current_key[1])
+				imgui.SetCursorPos(imgui.ImVec2(195 - calc.x / 2, 90))
+			end
+			imgui.TextColored(imgui.ImVec4(0.08, 0.64, 0.11, 1.00), current_key[1])
+			imgui.PopFont()
+		else
+			imgui.PushFont(font[3])
+			local calc = imgui.CalcTextSize(current_key[1])
+			imgui.SetCursorPos(imgui.ImVec2(195 - calc.x / 2, 90))
+			imgui.TextColored(imgui.ImVec4(0.90, 0.22, 0.22, 1.00), current_key[1])
+			imgui.PopFont()
+		end
+			
+			
+		if gui.Button(u8'Применить', {0, 144}, {185, 29}) then
+			if not compare_array_disable_order(setting.enter_key[1], current_key[2]) then
+				local is_hot_key_done = false
+				local num_hot_key_remove = 0
+				
+				if #all_keys ~= 0 and #current_key[2] ~= 0 then
+					for i = 1, #all_keys do
+						is_hot_key_done = compare_array_disable_order(all_keys[i], current_key[2])
+						if is_hot_key_done then break end
+					end
+					for i = 1, #all_keys do
+						if compare_array_disable_order(all_keys[i], setting.enter_key[1]) then
+							num_hot_key_remove = i
+							break
+						end
+					end
+				end
+				if is_hot_key_done then current_key = {u8'Такая комбинация уже существует', {}} end
+				if not is_hot_key_done then
+					if num_hot_key_remove ~= 0 then
+						table.remove(all_keys, num_hot_key_remove)
+						rkeys.unRegisterHotKey(setting.enter_key[1])
+					end
+					setting.enter_key[1] = current_key[2]
+					setting.enter_key[2] = current_key[1]
+					table.insert(all_keys, current_key[2])
+					rkeys.registerHotKey(current_key[2], 3, true, function() on_hot_key(setting.enter_key[1]) end)
+					lockPlayerControl(false)
+					edit_key = false
+					imgui.CloseCurrentPopup()
+					save()
+				end
+			else
+				lockPlayerControl(false)
+				edit_key = false
+				imgui.CloseCurrentPopup()
+			end
+		end
+		if gui.Button(u8'Очистить', {194, 144}, {186, 29}) then
+			current_key = {u8'Enter', {13}}
+		end
+			
+		imgui.EndChild()
+		imgui.EndPopup()
+	end
+end
+
 function stroi.draw_embedded(W, H)
 	local ui, config = stroi.ui, stroi.cfg()
 	stroi.flush(false)
@@ -32889,7 +36002,7 @@ function stroi.draw_embedded(W, H)
 		stroi.back()
 	end
 	if ui.screen == 'list' then
-		new_draw(16, 37)
+		new_draw(16, 73)
 		gui.Text(26, 26, 'Система умного строя', font[3])
 		if imgui.IsItemClicked(1) then imgui.OpenPopup('##StroiHeaderActions') end
 		if imgui.BeginPopup('##StroiHeaderActions') then
@@ -32908,6 +36021,17 @@ function stroi.draw_embedded(W, H)
 			end
 			save()
 		end
+        do
+            gui.DrawLine({16,52},{602,52},cl.line)
+            if sh_ui.key_row('stroi_continue_header',57,'Клавиша продолжения',
+                #setting.enter_key[1]>0 and u8:decode(setting.enter_key[2]) or nil,'Изменить клавишу',false,nil,not config.func) then
+                imgui.OpenPopup(u8'Изменить клавишу продолжения команды')
+                lockPlayerControl(true)
+                edit_key=true
+                enter_key=setting.enter_key[1]
+                current_key={u8'Enter',{13}}
+            end
+        end
 	else
 		stroi.ctext(W / 2, 10, u8(titles[ui.screen] or titles.list), bold_font[1])
 		if ui.screen == 'roster' and stroi.btn('refresh', W - 112, 6, 100, 26, 'Обновить', fa.ARROWS_ROTATE, 'soft', ui.fetching) then
@@ -32933,56 +36057,53 @@ function stroi.timer_visible()
 end
 
 win.stroi_timer = imgui.OnFrame(
-	function() return stroi.timer_visible() end,
-	function(self)
-		self.HideCursor = true
-		local s, run = stroi.cfg(), stroi.run
-		local W, H = 212, 104
-		local muted = imgui.ImVec4(0.50, 0.50, 0.50, 0.90)
-		imgui.SetNextWindowPos(imgui.ImVec2(s.pos.x, s.pos.y), stroi.moving and imgui.Cond.Always or imgui.Cond.Appearing, imgui.ImVec2(0.5, 0.5))
-		imgui.SetNextWindowSize(imgui.ImVec2(W, H))
-		local flags = imgui.WindowFlags.NoCollapse + imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse + imgui.WindowFlags.NoResize + imgui.WindowFlags.NoMove + imgui.WindowFlags.NoSavedSettings + imgui.WindowFlags.NoFocusOnAppearing + imgui.WindowFlags.NoBringToFrontOnFocus
-		if stroi.moving then flags = flags + imgui.WindowFlags.NoMouseInputs end
-		imgui.Begin('StroiTimer', nil, flags)
-		gui.DrawBox({4, 4}, {W - 8, H - 8}, cl.main, cl.line, 12, 15)
-		--> заголовок
-		gui.DrawCircle({26, 24}, 12, stroi.alpha(cl.def, 0.18))
-		stroi.ico(26, 24, fa.USERS, 3, stroi.acc_text())
-		stroi.tu(46, 15, u8'Строй', bold_font[1])
-		local big, cap, prog = '', '', 0
-		local col, pulse = nil, stroi.mix(stroi.acc_text(), cl.text, 0.30 + 0.30 * math.sin(os.clock() * 5))
-		if not run.active then --> предпросмотр (меню можно перетаскивать, когда включён курсор)
-			big, cap, prog, col = '05:00', '', 1, muted
-		else
-			stroi.tu(W - 16 - stroi.tw(run.step .. '/' .. run.total, bold_font[4]), 18, run.step .. '/' .. run.total, bold_font[4], muted)
-			if run.phase == 'send' then
-				big = (run.step < run.total) and stroi.fmt(run.timers[run.step] or 0) or '--:--'
-				cap = 'Отправка ' .. run.line .. '/' .. run.lines
-				prog = (run.lines > 0) and (run.line / run.lines) or 0
-				col = muted
-			elseif run.phase == 'timer' then
-				local left = math.max(0, run.timer_end - os.clock())
-				big = stroi.fmt(math.ceil(left))
-				cap = 'До следующего действия'
-				prog = (run.timer_len > 0) and (left / run.timer_len) or 0
-				if left <= 10 then col = pulse end
-			elseif run.phase == 'wait' then
-				big = run.expired and 'Время истекло!' or 'Подтвердите'
-				cap = u8:decode(setting.enter_key[2]) .. ' - продолжить'
-				prog, col = 1, pulse
-			else
-				big, cap, prog = 'Готово', 'Строй выполнен', 1
-			end
-		end
-		local bigf = (#big > 6 and not big:find(':')) and bold_font[1] or bold_font[3]
-		local bigu = u8(big)
-		stroi.ctext(W / 2, (bigf == bold_font[3]) and 40 or 50, bigu, bigf, col)
-		stroi.ctext(W / 2, 77, u8(cap), bold_font[4], muted)
-		--> полоса прогресса
-		gui.Draw({16, H - 12}, {W - 32, 4}, cl.bg, 4, 15)
-		if prog > 0.003 then gui.Draw({16, H - 12}, {(W - 32) * math.min(1, prog), 4}, cl.def, 4, 15) end
-		imgui.End()
-	end
+    function() return stroi.timer_visible() end,
+    function(self)
+        self.HideCursor=true
+        local cfg,run=stroi.cfg(),stroi.run
+        local scale,H=1,56
+        local label,text,progress,color='Строй','05:00',1,cl.text
+        local pulse=stroi.mix(stroi.acc_text(),cl.text,0.30+0.30*math.sin(os.clock()*5))
+        if run.active then
+            label='Строй'
+            if run.phase=='send' then
+                text=run.step<run.total and sh_timers.format_remaining(run.timers[run.step] or 0) or '--:--'
+                label='Строй · Отправка '..run.line..'/'..run.lines
+                progress=run.lines>0 and run.line/run.lines or 0
+            elseif run.phase=='timer' then
+                local remaining=math.max(0,run.timer_end-os.clock())
+                text=sh_timers.format_remaining(remaining)
+                progress=run.timer_len>0 and remaining/run.timer_len or 0
+                if remaining<=10 then color=pulse end
+            elseif run.phase=='wait' then
+                text=run.expired and 'Время истекло!' or 'Подтвердите'
+                label='Строй'
+                progress,color=1,pulse
+            else text,progress='Готово',1 end
+        end
+        local numeric=text:match('^[%d:]+$')~=nil
+        local face=numeric and bold_font[2] or bold_font[1]
+        local pixels=numeric and 26 or 18
+        local content
+        if numeric then
+            content=face:CalcTextSizeA(pixels,1000000,0,'8').x*#text
+        else
+            content=face:CalcTextSizeA(pixels,1000000,0,u8(text)).x
+        end
+        local W=math.min(sx-12,math.max(122,math.ceil(content+56)))
+        local x=math.max(W/2+6,math.min(sx-W/2-6,cfg.pos.x))
+        local y=math.max(H/2+6,math.min(sy-H/2-6,cfg.pos.y))
+        imgui.SetNextWindowPos(imgui.ImVec2(x,y),imgui.Cond.Always,imgui.ImVec2(0.5,0.5))
+        imgui.SetNextWindowSize(imgui.ImVec2(W,H))
+        imgui.SetNextWindowBgAlpha(0)
+        local flags=imgui.WindowFlags.NoCollapse+imgui.WindowFlags.NoTitleBar+imgui.WindowFlags.NoScrollbar
+            +imgui.WindowFlags.NoScrollWithMouse+imgui.WindowFlags.NoResize+imgui.WindowFlags.NoMove
+            +imgui.WindowFlags.NoSavedSettings+imgui.WindowFlags.NoFocusOnAppearing+imgui.WindowFlags.NoBringToFrontOnFocus
+        if stroi.moving then flags=flags+(imgui.WindowFlags.NoMouseInputs or 0) end
+        imgui.Begin('StroiTimer',nil,flags)
+        sh_ui.timer_card(scale,W,H,fa.USERS,label,text,progress,color)
+        imgui.End()
+    end
 )
 
 --> ---------- пункт в «Доп. функциях» ----------
@@ -32991,17 +36112,15 @@ function stroi.settings_item(x, y)
 	local height = 109
 	local muted = imgui.ImVec4(0.50, 0.50, 0.50, 0.90)
 	gui.DrawBox({x, y}, {586, height}, cl.tab, cl.line, 7, 15)
-	gui.Text(x + 10, y + 11, 'Команда активации', font[3])
-	stroi.tu(x + 222, y + 11, s.cmd ~= '' and ('/' .. s.cmd) or u8'Не назначена', font[3], s.cmd == '' and muted or nil)
-	if gui.Button(u8'Изменить...##stroi_menu_cmd', {x + 476, y + 6}, {100, 25}) then
+	if sh_ui.value_row('stroi_menu_cmd',y+6,'Команда активации',
+        s.cmd~='' and ('/'..s.cmd) or nil,'Изменить...',false,x+10,not s.func,true) then
 		lockPlayerControl(true)
 		edit_cmd, cur_cmd, new_cmd = true, s.cmd, s.cmd
 		imgui.OpenPopup(u8'Умный строй: команда активации')
 	end
 	gui.DrawLine({x, y + 36}, {x + 586, y + 36}, cl.line)
-	gui.Text(x + 10, y + 47, 'Клавиша активации', font[3])
-	stroi.tu(x + 222, y + 47, s.key[1] ~= '' and s.key[1] or u8'Не назначена', font[3], s.key[1] == '' and muted or nil)
-	if gui.Button(u8'Изменить...##stroi_menu_key', {x + 476, y + 42}, {100, 25}) then
+	if sh_ui.key_row('stroi_menu_key',y+42,'Клавиша активации',
+        #s.key[2]>0 and u8:decode(s.key[1]) or nil,'Изменить...',false,x+10,not s.func,true) then
 		current_key = {'', {}}
 		key_bool_cur = s.key[2]
 		lockPlayerControl(true)
@@ -33009,9 +36128,8 @@ function stroi.settings_item(x, y)
 		imgui.OpenPopup(u8'Умный строй: клавиша активации')
 	end
 	gui.DrawLine({x, y + 72}, {x + 586, y + 72}, cl.line)
-	gui.Text(x + 10, y + 83, 'Клавиша подтверждения', font[3])
-	stroi.tu(x + 222, y + 83, stroi.fit(setting.enter_key[2], font[3], 240), font[3])
-	if gui.Button(u8'Изменить...##stroi_enter_key', {x + 476, y + 78}, {100, 25}) then
+	if sh_ui.key_row('stroi_enter_key',y+78,'Клавиша подтверждения',
+        #setting.enter_key[1]>0 and u8:decode(setting.enter_key[2]) or nil,'Изменить...',false,x+10,not s.func,true) then
 		imgui.OpenPopup(u8'Изменить клавишу продолжения команды')
 		lockPlayerControl(true)
 		edit_key = true
@@ -33642,6 +36760,126 @@ function getStrByState2(keyState)
 end
 
 local clock_hud = {}
+sh_ui.clock_hud = clock_hud
+
+pcall(ffi.cdef,'uintptr_t __stdcall GetKeyboardLayout(unsigned long);')
+pcall(ffi.cdef,'HWND __stdcall GetForegroundWindow(void);')
+
+function sh_ui.input_sync_tick()
+    local now=os.clock()
+    if sh_ui.input_sync_at and now-sh_ui.input_sync_at<.10 then return end
+    sh_ui.input_sync_at=now
+    local ok=pcall(function()
+        local hwnd=ffi.C.GetForegroundWindow()
+        if hwnd==0 then return end
+        sh_ui.input_process=sh_ui.input_process or ffi.new('unsigned long[1]')
+        local thread=ffi.C.GetWindowThreadProcessId(hwnd,sh_ui.input_process)
+        if thread==0 then return end
+        local layout=tonumber(ffi.C.GetKeyboardLayout(thread))
+        if layout==0 or ffi.C.GetForegroundWindow()~=hwnd then return end
+        local mine=tonumber(sh_ui.input_process[0])==tonumber(ffi.C.GetCurrentProcessId())
+        if not mine then
+            sh_ui.input_pending=nil
+            local outgoing=sh_ui.input_outgoing
+            if outgoing and layout~=outgoing.layout and now<outgoing.deadline then
+                if outgoing.hwnd~=hwnd then
+                    outgoing.hwnd,outgoing.before=hwnd,layout
+                    -- An Alt+Tab can precede delivery of the broadcast request.
+                    ffi.C.PostMessageA(hwnd,0x0050,0,ffi.cast('intptr_t',outgoing.layout))
+                elseif layout~=outgoing.before then
+                    -- A new choice made outside the game takes precedence.
+                    sh_ui.input_outgoing=nil
+                    sh_ui.external_layout=layout
+                end
+            else
+                sh_ui.input_outgoing=nil
+                sh_ui.external_layout=layout
+            end
+        else
+            local pending=sh_ui.input_pending
+            if sh_ui.input_was_external and sh_ui.external_layout
+                and layout~=sh_ui.external_layout then
+                local target=sh_ui.external_layout
+                if ffi.C.PostMessageA(hwnd,0x0050,0,ffi.cast('intptr_t',target))~=0 then
+                    sh_ui.input_pending={layout=target,before=layout,deadline=now+.75}
+                end
+            elseif pending then
+                if layout==pending.layout then
+                    sh_ui.input_pending=nil
+                    sh_ui.external_layout=layout
+                elseif layout~=pending.before then
+                    -- The user selected another language while the request was pending.
+                    sh_ui.input_pending=nil
+                    sh_ui.external_layout=layout
+                    if ffi.C.PostMessageA(0xffff,0x0050,0,ffi.cast('intptr_t',layout))~=0 then
+                        sh_ui.input_outgoing={layout=layout,deadline=now+.75}
+                    end
+                elseif now>=pending.deadline then
+                    sh_ui.input_pending=nil
+                end
+            elseif sh_ui.input_game_layout and layout~=sh_ui.input_game_layout then
+                -- One asynchronous request per actual game layout change, not per frame.
+                sh_ui.external_layout=layout
+                if ffi.C.PostMessageA(0xffff,0x0050,0,ffi.cast('intptr_t',layout))~=0 then
+                    sh_ui.input_outgoing={layout=layout,deadline=now+.75}
+                end
+            end
+            sh_ui.input_game_layout=layout
+        end
+        if sh_ui.clock_hud then sh_ui.clock_hud.next_input=nil end
+        sh_ui.input_was_external=not mine
+    end)
+    sh_ui.input_sync_error=not ok or nil
+end
+
+function sh_ui.main_cursor_ready()
+    return windows.main[0] and not close_win_anim and not scene_active
+        and isGameWindowForeground() and not isPauseMenuActive()
+end
+
+function sh_ui.main_cursor_mode(active)
+    local bit=require 'bit'
+    if active then
+        if not sh_ui.main_cursor_owned then
+            -- Called before NewFrame, after mimgui switches to this script's context.
+            local io=imgui.GetIO()
+            sh_ui.main_cursor_io=io
+            sh_ui.main_cursor_previous=io.MouseDrawCursor
+            sh_ui.main_cursor_nochange=bit.band(io.ConfigFlags,imgui.ConfigFlags.NoMouseCursorChange)~=0
+            sh_ui.main_cursor_owned=true
+        end
+        local io=sh_ui.main_cursor_io
+        io.MouseDrawCursor=false
+        io.ConfigFlags=bit.bor(io.ConfigFlags,imgui.ConfigFlags.NoMouseCursorChange)
+    elseif sh_ui.main_cursor_owned then
+        -- The main loop may run with another script's ImGui context active.
+        local io=sh_ui.main_cursor_io
+        io.MouseDrawCursor=sh_ui.main_cursor_previous
+        if not sh_ui.main_cursor_nochange then
+            io.ConfigFlags=bit.band(io.ConfigFlags,bit.bnot(imgui.ConfigFlags.NoMouseCursorChange))
+        end
+        sh_ui.main_cursor_owned=false
+        sh_ui.main_cursor_io=nil
+        sh_ui.main_cursor_previous=nil
+        sh_ui.main_cursor_nochange=nil
+    end
+end
+
+function sh_ui.main_cursor_restore_tick()
+    if sh_ui.main_cursor_owned and not sh_ui.main_cursor_ready() then sh_ui.main_cursor_mode(false) end
+end
+
+function sh_ui.keyboard_layout_id()
+    local ok,language=pcall(function()
+        local hwnd=ffi.C.GetForegroundWindow()
+        if hwnd==0 then return nil end
+        local thread=ffi.C.GetWindowThreadProcessId(hwnd,nil)
+        if thread==0 then return nil end
+        return bit.band(tonumber(ffi.C.GetKeyboardLayout(thread)),0xffff)
+    end)
+    if ok and language and language~=0 then return string.format('%08X',language) end
+    return ffi.C.GetKeyboardLayoutNameA(KeyboardLayoutName)~=0 and ffi.string(KeyboardLayoutName) or nil
+end
 
 function time_hud_func_and_distance_point()
 	local bias = 0
@@ -33649,16 +36887,20 @@ function time_hud_func_and_distance_point()
 		local now = os.clock()
 		if not clock_hud.next_input or now >= clock_hud.next_input then
 			clock_hud.next_input = now + 0.10
-			local layout = ffi.C.GetKeyboardLayoutNameA(KeyboardLayoutName) ~= 0 and ffi.string(KeyboardLayoutName)
+			local layout = sh_ui.keyboard_layout_id()
 			if layout and layout ~= clock_hud.layout then
 				local locale = tonumber(layout, 16)
 				clock_hud.layout, clock_hud.language = layout, nil
-				if locale and ffi.C.GetLocaleInfoA(locale, 0x00000002, LocalInfo, BuffSize) > 0 then
+                local primary = bit.band(tonumber(layout:sub(-4),16) or 0,0x3ff)
+                if primary == 0x19 then clock_hud.language = 'Ru'
+                elseif primary == 0x09 then clock_hud.language = 'En' end
+				if locale and ffi.C.GetLocaleInfoA(bit.band(locale,0xffff), 0x00000059, LocalInfo, BuffSize) > 0 then
 					local name = ffi.string(LocalInfo)
-					clock_hud.language = name:find('Русский', 1, true) and 'Ru' or name:find('Английский', 1, true) and 'En' or nil
+					clock_hud.language = name:sub(1,1):upper() .. name:sub(2):lower()
 				end
 			end
 			clock_hud.caps = ffi.C.GetKeyState(20)
+			clock_hud.caps_sample = (clock_hud.caps_sample or 0) + 1
 		end
 		local second = os.time()
 		if clock_hud.second ~= second then
@@ -33673,8 +36915,8 @@ function time_hud_func_and_distance_point()
 			clock_hud.text = ('%s | {ffeeaa}%s{ffffff} %s'):format(clock_hud.date, clock_hud.language or '', getStrByState2(clock_hud.caps))
 			clock_hud.width = renderGetFontDrawTextLength(fontPD, clock_hud.text)
 		end
-		bias = clock_hud.width + 10
-		renderFontDrawText(fontPD, clock_hud.text, 20, sy - 25, 0xFFFFFFFF)
+        bias = clock_hud.width + 10
+        renderFontDrawText(fontPD, clock_hud.text, 20, sy - 25, 0xFFFFFFFF)
 	end
 
 	local markers = setting.display_map_distance
@@ -43035,11 +46277,14 @@ cmd_defoult = {
 	army = {}, --> Для служащих в армии
 	fire_department = {}, --> Для сотрудников пожарного департмамента
 	jail = {}, --> Для сотрудников тюрьмы
-	police = {} --> Для сотрудников полиции
-	--smi = {} --> Для сотрудников СМИ
+	police = {}, --> Для сотрудников полиции
+	smi = {} --> [SH-SMI] Для сотрудников СМИ
 }
 
 function add_cmd_defoult()
+--> [SH-SMI]
+    SMI.refresh_defaults()
+--> [SH-SMI-End]
 	--> Добавить команды для всех организаций
 	for i = 1, #cmd_defoult_json_for_all do
 		local res, set = pcall(decodeJson, cmd_defoult_json_for_all[i])
@@ -43225,7 +46470,9 @@ function reset_state()
 end
  
 function onScriptTerminate(script, game_quit)
-	if script ~= thisScript() then return end
+    if script ~= thisScript() then return end
+    pcall(sh_ui.main_cursor_mode,false)
+    sh_voice.shutdown()
 	music_stream_shutdown()
 	sh_browser_close()
 	if game_quit then return end  -- нормальный выход / перезагрузка игры
@@ -43659,37 +46906,465 @@ function sh_audit.decode_police_db(data)
 	return chapters
 end
 
+function sh_audit.normalize_ticket_db(chapters)
+    local result, by_header = {}, {}
+    for _, chapter in ipairs(chapters) do
+        local header = type(chapter.headerText) == 'string' and chapter.headerText:match('^%s*(.-)%s*$') or ''
+        local key = header ~= '' and (tostring(chapter.showChapter) .. ':' .. header) or nil
+        local previous = key and by_header[key]
+        if previous then
+            for _, article in ipairs(chapter.chapter) do
+                previous.chapter[#previous.chapter + 1] = article
+            end
+        else
+            result[#result + 1] = chapter
+            if key then by_header[key] = chapter end
+        end
+    end
+    local ak, count = u8'АК', 0
+    for _, chapter in ipairs(result) do
+        for _, article in ipairs(chapter.chapter) do
+            if type(article) == 'table' and type(article.code) == 'string' then
+                local number = article.code:match('^(%d[%d%.]*)%s+' .. ak .. '%s*$')
+                if number == '29' or (number and number:match('^29%.%d+$')) then
+                    local old_code = article.code
+                    local new_code = (count == 0 and '29' or ('29.' .. count)) .. ' ' .. ak
+                    article.code = new_code
+                    if type(article.text) == 'string' and article.text:sub(1, #old_code) == old_code then
+                        local tail = article.text:sub(#old_code + 1)
+                        if tail == '' or tail:match('^%s') then article.text = new_code .. tail end
+                    end
+                    count = count + 1
+                end
+            end
+        end
+    end
+    return result
+end
+
 function sh_audit.read_police_db(path)
 	local file = io.open(path, 'rb')
 	if not file then return end
 	local data = file:read(2 * 1024 * 1024 + 1)
 	file:close()
-	if data and #data <= 2 * 1024 * 1024 then return sh_audit.decode_police_db(data) end
+	if data and #data <= 2 * 1024 * 1024 then
+        local chapters = sh_audit.decode_police_db(data)
+        if chapters and path:gsub('\\', '/'):lower():find('/autoticket/', 1, true) then
+            return sh_audit.normalize_ticket_db(chapters)
+        end
+        return chapters
+    end
+end
+
+function sh_audit.decode_ten_codes(data)
+    if type(data) ~= 'string' or #data > 2 * 1024 * 1024 then return end
+    local ok, groups = pcall(json.decode, (data:gsub('^\239\187\191', '')))
+    if not ok or type(groups) ~= 'table' or not next(groups) then return end
+    for name, codes in pairs(groups) do
+        if type(name) ~= 'string' or name == '' or type(codes) ~= 'table' or not next(codes) then return end
+        for code, label in pairs(codes) do
+            if type(code) ~= 'string' or code == '' or type(label) ~= 'string' or not label:find('%S') then return end
+        end
+    end
+    return groups
+end
+
+function sh_audit.ten_codes_for_server(groups, server_name)
+    if type(groups) ~= 'table' or type(server_name) ~= 'string' or not server_name:match('^[A-Za-z]+$') then return end
+    if type(groups[server_name]) == 'table' then return groups[server_name], server_name end
+    local best
+    for name in pairs(groups) do
+        for member in name:gmatch('[^_%-]+') do
+            if member:lower() == server_name:lower() and (not best or name < best) then best = name end
+        end
+    end
+    best = best or 'Default_Winslow_Scottdale_SaintRose_QueenCreek'
+    return groups[best], best
+end
+
+function sh_audit.load_ten_codes()
+    -- Never keep the previous server's translations after a profile change or bad file.
+    local data = sh_resource.read_bounded(dir .. '/State Helper/Police/tencode.json', 2 * 1024 * 1024)
+    local groups = sh_audit.decode_ten_codes(data)
+    local codes = groups and sh_audit.ten_codes_for_server(groups, s_na)
+    local selected = {}
+    if codes then
+        for code, label in pairs(codes) do
+            local key, value = sh_audit.police_text(code), sh_audit.police_text(label)
+            if key and value then selected[key] = value end
+        end
+    end
+    tenCodes = selected
+    return codes ~= nil
+end
+
+function sh_audit.police_update_target(state, kind, server_name, manifest)
+    if kind == 'TenCodes' then
+        local entry = manifest and manifest.shared and manifest.shared.tencode
+        local function validate(data)
+            local groups = sh_audit.decode_ten_codes(data)
+            if groups and sh_audit.ten_codes_for_server(groups, server_name) then return groups end
+        end
+        return state.root .. 'tencode.json', 'TenCodes/shared', 'Ten-Codes',
+            validate, entry, entry and entry.revision, 'data/tencode.json'
+    end
+    local entry = manifest and manifest.files[kind] and manifest.files[kind][server_name]
+    return state.root .. kind .. '/' .. server_name .. '.json', kind .. '/' .. server_name,
+        kind == 'AutoSu' and 'УК' or 'АК', sh_audit.decode_police_db,
+        entry, manifest and manifest.revision, 'data/' .. kind .. '/' .. server_name .. '.json'
+end
+
+function sh_audit.police_update_health(state)
+    local now = os.time()
+    if now < (state.health_due or 0) then return end
+    state.health_due = now + 30
+    for _, kind in ipairs({'AutoSu', 'AutoTicket', 'TenCodes'}) do
+        local enabled = (kind == 'AutoSu' and setting.police_settings.smart_su)
+            or (kind == 'AutoTicket' and setting.police_settings.smart_ticket)
+            or (kind == 'TenCodes' and setting.police_settings.ten_code)
+        if enabled then
+            local path, _, _, validate = sh_audit.police_update_target(state, kind, s_na)
+            local data = sh_resource.read_bounded(path, 2 * 1024 * 1024)
+            if not data or not validate(data) then
+                if kind == 'TenCodes' and sh_audit.reload_ten_codes then sh_audit.reload_ten_codes() end
+                if (state.failures[s_na] or 0) == 0 then state.due[s_na] = 0 end
+            end
+        end
+    end
+end
+
+function sh_audit.police_update_server_changed()
+    local state = sh_audit.police_update_state()
+    if state.job and state.job.server ~= s_na then
+        state.due[state.job.server] = 0
+        state.job = nil -- Invalidate callbacks; fetch cleans its own temporary file.
+    end
+    if s_na and s_na ~= '' then state.due[s_na], state.health_due = 0, 0 end
+end
+
+-- Police databases have an independent, commit-pinned update catalogue.
+function sh_audit.police_update_state()
+    if sh_audit.police_updates then return sh_audit.police_updates end
+    local root = dir .. '/State Helper/Police/'
+    if not doesDirectoryExist(root) then createDirectory(root) end
+    local state = {root = root, records = {}, due = {}, failures = {}, warned = {}}
+    local raw = sh_resource.read_bounded(root .. '.updates.json', 128 * 1024)
+    if raw then
+        local ok, decoded = pcall(json.decode, raw)
+        if ok and type(decoded) == 'table' and decoded.schema == 1 and type(decoded.records) == 'table' then
+            state.records = decoded.records
+        end
+    end
+    sh_audit.police_updates = state
+    return state
+end
+
+function sh_audit.police_update_notice(kind, text)
+    local color = kind == 'success' and '23E64A' or (kind == 'info' and '73B7FF' or 'FFAD42')
+    if setting.cef_notif then
+        cefnotig('{' .. color .. '}[SH]{FFFFFF} ' .. text, 5000)
+    else
+        sampAddChatMessage('[SH]{FFFFFF} ' .. text, tonumber(color, 16))
+    end
+end
+
+function sh_audit.police_manifest(data)
+    local ok, manifest = pcall(json.decode, data or '')
+    if not ok or type(manifest) ~= 'table' or manifest.schema ~= 1
+        or type(manifest.revision) ~= 'string' or #manifest.revision ~= 40
+        or manifest.revision:find('[^a-f0-9]') or type(manifest.files) ~= 'table' then return end
+    for _, kind in ipairs({'AutoSu', 'AutoTicket'}) do
+        if type(manifest.files[kind]) ~= 'table' then return end
+        for server_name, entry in pairs(manifest.files[kind]) do
+            if type(server_name) ~= 'string' or not server_name:match('^[A-Za-z]+$')
+                or type(entry) ~= 'table' or type(entry.size) ~= 'number' or entry.size % 1 ~= 0
+                or entry.size < 1 or entry.size > 2 * 1024 * 1024
+                or type(entry.sha256) ~= 'string' or #entry.sha256 ~= 64
+                or entry.sha256:find('[^a-f0-9]') then return end
+        end
+    end
+    if manifest.shared ~= nil then
+        local entry = type(manifest.shared) == 'table' and manifest.shared.tencode
+        if type(entry) ~= 'table' or type(entry.revision) ~= 'string' or #entry.revision ~= 40
+            or entry.revision:find('[^a-f0-9]') or type(entry.sha256) ~= 'string' or #entry.sha256 ~= 64
+            or entry.sha256:find('[^a-f0-9]') or type(entry.size) ~= 'number' or entry.size % 1 ~= 0
+            or entry.size < 1 or entry.size > 2 * 1024 * 1024 then return end
+    end
+    return manifest
+end
+
+function sh_audit.police_digest(data)
+    if not data then return end
+    local ok, digest = pcall(sh_resource.sha256, data)
+    if ok then return digest end
+end
+
+function sh_audit.police_update_save(state)
+    local ok, encoded = pcall(json.encode, {schema = 1, records = state.records})
+    if not ok or not write_file(state.root .. '.updates.json', encoded) then
+        print('[SH Police Update] Could not save update metadata')
+        return false
+    end
+    return true
+end
+
+function sh_audit.police_update_finish(job)
+    local state = sh_audit.police_update_state()
+    if state.job ~= job then return end
+    state.job = nil
+    if #job.errors > 0 then
+        state.failures[job.server] = (state.failures[job.server] or 0) + 1
+        local delay = ({60, 300, 900})[state.failures[job.server]] or 3600
+        state.due[job.server] = os.time() + delay
+    else
+        state.failures[job.server] = 0
+    end
+    if not state.due[job.server] or #job.errors == 0 then state.due[job.server] = os.time() + 3600 end
+    if s_na ~= job.server then return end
+    if #job.updated > 0 then
+        local text = 'Обновлены базы для ' .. job.server .. ': ' .. table.concat(job.updated, ', ') .. '.'
+        if windows.smart_su[0] or windows.smart_ticket[0] then
+            text = text .. ' Новая база применяется при следующем открытии меню.'
+        end
+        sh_audit.police_update_notice('success', text)
+    end
+    if #job.protected > 0 then
+        local key = table.concat(job.protected, '|') .. job.server
+        if job.manual or not state.warned[key] or os.time() - state.warned[key] >= 3600 then
+            state.warned[key] = os.time()
+            sh_audit.police_update_notice('warning', table.concat(job.protected, ' и ')
+                .. ': обнаружены свои изменения. Автообновление этих файлов пропущено.')
+        end
+    end
+    if #job.errors > 0 then
+        print('[SH Police Update] ' .. job.server .. ': ' .. table.concat(job.errors, '; '))
+        local key = 'error:' .. job.server
+        if job.manual or (job.missing and (not state.warned[key] or os.time() - state.warned[key] >= 3600)) then
+            state.warned[key] = os.time()
+            sh_audit.police_update_notice('warning', 'Не удалось обновить базы полиции. Существующие файлы сохранены; проверка повторится позже.')
+        end
+    elseif job.manual and #job.updated == 0 and #job.protected == 0 then
+        sh_audit.police_update_notice('info', 'Базы полиции для ' .. job.server .. ' актуальны.')
+    end
+end
+
+function sh_audit.police_update_next(job)
+    local state = sh_audit.police_update_state()
+    if state.job ~= job then return end
+    job.index = job.index + 1
+    local kind = job.kinds[job.index]
+    if not kind then sh_audit.police_update_finish(job); return end
+    local path, record_key, label, validate, entry, revision, remote_path =
+        sh_audit.police_update_target(state, kind, job.server, job.manifest)
+    if not entry then
+        job.errors[#job.errors + 1] = label .. ': no catalogue entry'
+        sh_audit.police_update_next(job); return
+    end
+    if kind ~= 'TenCodes' then
+        local folder = state.root .. kind .. '/'
+        if not doesDirectoryExist(folder) then createDirectory(folder) end
+    end
+    local original = sh_resource.read_bounded(path, 2 * 1024 * 1024)
+    local valid_original = original and validate(original) ~= nil
+    local original_hash = sh_audit.police_digest(original)
+    if original and not original_hash then
+        job.errors[#job.errors + 1] = label .. ': hash unavailable'
+        sh_audit.police_update_next(job); return
+    end
+    if not valid_original then job.missing = true end
+    local record = state.records[record_key]
+    if original_hash == entry.sha256 and #original == entry.size and valid_original then
+        if type(record) ~= 'table' or record.sha256 ~= original_hash then
+            state.records[record_key] = {sha256 = original_hash, size = #original}
+            sh_audit.police_update_save(state)
+        end
+        sh_audit.police_update_next(job); return
+    end
+    if valid_original and type(record) == 'table' and type(record.sha256) == 'string'
+        and record.sha256 ~= original_hash then
+        job.protected[#job.protected + 1] = label
+        sh_audit.police_update_next(job); return
+    end
+    local url = 'https://raw.githubusercontent.com/kysteno4ek/StateHelper/' .. revision .. '/' .. remote_path
+    sh_resource.fetch(url, path, 2 * 1024 * 1024, 30000, function(_, data, staged, reason)
+        if state.job ~= job then return end
+        local failure = reason
+        if not data or #data ~= entry.size or sh_audit.police_digest(data) ~= entry.sha256
+            or not validate(data) then failure = failure or 'hash, size or schema mismatch' end
+        if not failure then
+            local current = sh_resource.read_bounded(path, 2 * 1024 * 1024)
+            if current ~= original then
+                job.protected[#job.protected + 1] = label
+                sh_audit.police_update_next(job); return
+            end
+            if original then
+                -- Keep the migration backup forever; .bak is the preceding installed version.
+                local backup_path = path .. (type(record) ~= 'table' and '.before-auto-update.bak' or '.bak')
+                local exists = io.open(backup_path, 'rb')
+                if exists then exists:close() end
+                if (type(record) == 'table' or not exists) and not write_file(backup_path, original) then
+                    failure = 'backup failed'
+                end
+            end
+            if not failure and ffi.load('kernel32').MoveFileExA(staged, path, 9) == 0 then failure = 'replace failed' end
+        end
+        if failure then
+            job.errors[#job.errors + 1] = label .. ': ' .. tostring(failure)
+        else
+            state.records[record_key] = {sha256 = entry.sha256, size = entry.size}
+            sh_audit.police_update_save(state)
+            job.updated[#job.updated + 1] = label
+            if kind == 'TenCodes' and sh_audit.reload_ten_codes then sh_audit.reload_ten_codes() end
+        end
+        -- Existing nonempty menu data and selected indices remain an immutable snapshot.
+        sh_audit.police_update_next(job)
+    end)
+end
+
+function sh_audit.police_update_check(manual)
+    if type(s_na) ~= 'string' or not s_na:match('^[A-Za-z]+$') then
+        if manual then sh_audit.police_update_notice('warning', 'Сначала выберите сервер в личной информации.') end
+        return false
+    end
+    local state = sh_audit.police_update_state()
+    if state.job then
+        if state.job.server == s_na then state.job.manual = state.job.manual or manual end
+        return false
+    end
+    local kinds = {}
+    if manual or setting.police_settings.smart_su then kinds[#kinds + 1] = 'AutoSu' end
+    if manual or setting.police_settings.smart_ticket then kinds[#kinds + 1] = 'AutoTicket' end
+    if manual or setting.police_settings.ten_code then kinds[#kinds + 1] = 'TenCodes' end
+    if #kinds == 0 then return false end
+    local job = {server = s_na, manual = manual, kinds = kinds, index = 0, updated = {}, errors = {}, protected = {}, deadline = os.time() + 150}
+    state.job = job
+    state.due[s_na] = os.time() + 3600
+    local url = 'https://raw.githubusercontent.com/kysteno4ek/StateHelper/beta/data/police-manifest.json?check=' .. os.time()
+    sh_resource.fetch(url, state.root .. '.manifest', 128 * 1024, 30000, function(id, data, staged, reason)
+        if state.job ~= job then return end
+        job.manifest = sh_audit.police_manifest(data)
+        if not job.manifest then
+            job.errors[#job.errors + 1] = reason or 'invalid update catalogue'
+            for _, kind in ipairs(job.kinds) do
+                local path, _, _, validate = sh_audit.police_update_target(state, kind, job.server)
+                local local_data = sh_resource.read_bounded(path, 2 * 1024 * 1024)
+                if not local_data or not validate(local_data) then job.missing = true end
+            end
+            sh_audit.police_update_finish(job); return
+        end
+        sh_audit.police_update_next(job)
+    end)
+    return true
+end
+
+function sh_audit.police_update_tick()
+    -- The shared downloader catches callback exceptions. Recover the queue even in that case.
+    local active = sh_audit.police_updates and sh_audit.police_updates.job
+    if active and os.time() >= active.deadline then
+        active.errors[#active.errors + 1] = 'update watchdog timeout'
+        sh_audit.police_update_finish(active)
+    end
+    if not setting or not setting.police_settings or not tonumber(setting.org)
+        or setting.org < 11 or setting.org > 15 or not s_na or s_na == '' then return end
+    local state = sh_audit.police_update_state()
+    if not state.job then
+        sh_audit.police_update_health(state)
+        if os.time() >= (state.due[s_na] or 0) then sh_audit.police_update_check(false) end
+    end
+end
+
+function sh_audit.police_update_settings(y)
+    new_draw(y, 53)
+    gui.Text(26, y + 9, 'Базы УК, АК и Ten-Codes', font[3])
+    gui.TextInfo({26, y + 28}, {'Автоматическая проверка раз в час.'})
+    local state = sh_audit.police_updates
+    local disabled
+    if state and state.job then disabled = false end
+    if gui.Button(u8'Проверить обновления##police_update', {381, y + 10}, {200, 25}, disabled) then
+        if not state or not state.job then sh_audit.police_update_check(true) end
+    end
 end
 
 function sh_audit.download_police_db(kind, label)
-	if not s_na or not s_na:match('^%a+$') then
-		suui.notify('Не удалось определить сервер для загрузки базы ' .. label .. '.')
-		return
-	end
-	local root = dir .. '/State Helper/Police/'
-	local folder = root .. kind .. '/'
-	if not doesDirectoryExist(root) then createDirectory(root) end
-	if not doesDirectoryExist(folder) then createDirectory(folder) end
-	local path = folder .. s_na .. '.json'
-	sh_audit.police_downloads = sh_audit.police_downloads or {}
-	if sh_audit.police_downloads[path] or sh_audit.read_police_db(path) then return end
-	sh_audit.police_downloads[path] = true
-	local url = 'https://raw.githubusercontent.com/kysteno4ek/StateHelper/beta/data/' .. kind .. '/' .. s_na .. '.json'
-	sh_resource.download(url, path, function(_, status)
-		if status == dlstatus.STATUS_ENDDOWNLOADDATA or status == dlstatus.STATUS_DOWNLOAD_ERROR then
-			sh_audit.police_downloads[path] = nil
-		end
-		if status == dlstatus.STATUS_DOWNLOAD_ERROR then
-			suui.notify('Не удалось загрузить базу ' .. label .. ' для этого сервера.')
-		end
-	end, function(data) return sh_audit.decode_police_db(data) ~= nil end)
+    -- All initial downloads and refreshes share one verified catalogue and queue.
+    local state = sh_audit.police_update_state()
+    if s_na and sh_audit.read_police_db(state.root .. kind .. '/' .. s_na .. '.json') then return end
+    if not state.job and s_na and os.time() >= (state.due[s_na] or 0) then sh_audit.police_update_check(false) end
 end
+
+function sh_audit.server_detect(address)
+    for name, addresses in pairs(ips) do
+        for _, candidate in ipairs(addresses) do
+            if candidate:lower() == address:lower() then return name end
+        end
+    end
+    local ok, title = pcall(sampGetCurrentServerName)
+    if not ok or type(title) ~= 'string' then return '' end
+    title = title:lower():gsub('[%s_%-]', '')
+    local best = ''
+    for name in pairs(ips) do
+        local token = name == 'VC' and 'vicecity' or name:lower()
+        if #name > #best and title:find(token, 1, true) then best = name end
+    end
+    return best
+end
+
+function sh_audit.server_reset()
+    -- Do not mix selections or delayed responses from two rule profiles.
+    windows.smart_su[0], windows.smart_ticket[0] = false, false
+    smartSuState.reasons, smartSuState.selected, smartSuState.chapterStates = {}, {}, {}
+    smartSuState.totalStars, smartSuState.searchQuery = 0, ''
+    smartSuState.selectedArticle, smartSuState.pendingRangeArticle = nil, nil
+    smartSuState.showPenaltySelector[0] = false
+    smartTicketState.reasons, smartTicketState.selected, smartTicketState.chapterStates = {}, {}, {}
+    smartTicketState.totalMoney, smartTicketState.searchQuery = 0, ''
+    smartTicketState.targetNick, smartTicketState.targetServer = nil, nil
+    smartSuState.anim.is_opening, smartSuState.anim.is_closing = false, false
+    smartTicketState.anim.is_opening, smartTicketState.anim.is_closing = false, false
+    suui.reset()
+    tkui.reset()
+    unprison, unprison_id = false, nil
+    sh_audit.members_request_clear()
+    phone_mb_stop()
+    stroi.own_members, stroi.own_updated = {}, 0
+    if s_na ~= '' then
+        local root = dir .. '/State Helper/Police/'
+        smartSuState.reasons = sh_audit.read_police_db(root .. 'AutoSu/' .. s_na .. '.json') or {}
+        smartTicketState.reasons = sh_audit.read_police_db(root .. 'AutoTicket/' .. s_na .. '.json') or {}
+        if tonumber(setting.org) and setting.org >= 11 and setting.org <= 15 then
+            download_wanted_reasons()
+            download_ticket_reasons()
+        end
+    end
+    if sh_audit.reload_ten_codes then sh_audit.reload_ten_codes() end
+    sh_audit.police_update_server_changed()
+end
+
+function sh_audit.server_refresh()
+    local ip, port = sampGetCurrentServerAddress()
+    if type(ip) ~= 'string' or ip == '' or not tonumber(port) or tonumber(port) <= 0 then return end
+    local address = ip:lower() .. ':' .. tostring(port)
+    local changed_address = sh_audit.server_address ~= address
+    if changed_address or not sh_audit.server_auto_name or sh_audit.server_auto_name == '' then
+        sh_audit.server_auto_name = sh_audit.server_detect(address)
+    end
+    local selected = sh_audit.server_auto_name or ''
+    local changed = changed_address or s_na ~= selected
+    sh_audit.server_address, server, s_na = address, address, selected
+    if changed then sh_audit.server_reset() end
+    return changed
+end
+
+function sh_audit.server_tick()
+    local now = os.clock()
+    if sh_audit.server_next_check and now < sh_audit.server_next_check then return end
+    sh_audit.server_next_check = now + 1
+    if not sampIsLocalPlayerSpawned() then return end
+    sh_audit.server_refresh()
+    sh_audit.police_update_tick()
+end
+
+
 
 function download_wanted_reasons()
 	sh_audit.download_police_db('AutoSu', 'УК')
@@ -44013,3 +47688,286 @@ function changeWantedPosition()
 		end)
 	end
 end   
+
+-- Risk confirmation state belongs exclusively to the main MoonLoader VM.
+function sh_voice.confirm_now()
+    if not sh_voice.confirm_clock then
+        pcall(ffi.cdef,'unsigned long __stdcall GetTickCount(void);')
+        sh_voice.confirm_clock=ffi.load('kernel32')
+    end
+    local value=tonumber(sh_voice.confirm_clock.GetTickCount())/1000
+    if sh_voice.confirm_clock_last and value<sh_voice.confirm_clock_last then sh_voice.confirm_clock_epoch=(sh_voice.confirm_clock_epoch or 0)+4294967.296 end
+    sh_voice.confirm_clock_last=value
+    return value+(sh_voice.confirm_clock_epoch or 0)
+end
+
+function sh_voice.clear_confirmation(reason,silent)
+    local pending=sh_voice.pending
+    sh_voice.pending=nil
+    if not pending then return end
+    if pending.request==sh_voice.request and sh_voice.state~='idle' then sh_voice.stop(true) end
+    if reason and not silent then sh_voice.message('warning',reason) end
+end
+
+function sh_voice.confirmation_text()
+    local p=sh_voice.pending
+    if not p then return end
+    return 'Подтвердите: '..u8:decode(p.command.title)..' ('..math.max(0,math.ceil(p.deadline-sh_voice.confirm_now()))..' с). '..(p.fallback and 'Отпустите и нажмите клавишу голоса ещё раз.' or 'Скажите «подтверждаю» или «отмена».')
+end
+
+function sh_voice.confirmation_valid()
+    local p=sh_voice.pending
+    if not p then return false end
+    if sh_voice.confirm_now()>=p.deadline then sh_voice.clear_confirmation('Время подтверждения истекло');return false end
+    if p.version~=sh_voice.commands_version then sh_voice.clear_confirmation('Команда изменилась: повторите запрос');return false end
+    if not setting.voice.enabled or sh_voice.blocked(false) or (windows and windows.main and windows.main[0]) then sh_voice.clear_confirmation(nil,true);return false end
+    return true
+end
+
+function sh_voice.confirm_pending()
+    if not sh_voice.confirmation_valid() then return end
+    local p=sh_voice.pending
+    sh_voice.clear_confirmation(nil,true)
+    local ok,message=sh_voice.execute(p.command,p.ctx,true)
+    sh_voice.message(ok and 'success' or 'warning',message)
+end
+
+function sh_voice.rearm_confirmation()
+    if not sh_voice.confirmation_valid() then return end
+    local p=sh_voice.pending
+    if p.fallback or sh_voice.state~='idle' then return end
+    sh_voice.start(false,'confirm')
+    if sh_voice.pending~=p then return end
+    if sh_voice.state=='idle' then p.fallback=true else p.request=sh_voice.request end
+end
+
+function sh_voice.dispatch(command)
+    if sh_voice.pending then return false,'Сначала подтвердите или отмените ожидающее действие' end
+    local action=command and command.action and sh_voice.actions[command.action.type]
+    if not action then return false,'Неизвестное действие' end
+    if action.risk~='confirm' then return sh_voice.execute(command) end
+    if sh_voice.blocked(false) or (windows and windows.main and windows.main[0]) then return false,'Действие сейчас недоступно' end
+    local ctx
+    if action.context then
+        local called,value,problem=pcall(action.context,command.action.args or {})
+        if not called or value==nil or value==false then return false,problem or 'Не удалось проверить действие' end
+        ctx=value
+    end
+    sh_voice.pending={command=sh_voice.copy(command),ctx=ctx and sh_voice.copy(ctx),deadline=sh_voice.confirm_now()+4,
+        version=sh_voice.commands_version,fallback=false,armed=not sh_voice.held}
+    local p=sh_voice.pending
+    sh_voice.start(false,'confirm')
+    if sh_voice.pending~=p then return false,'Не удалось запустить подтверждение' end
+    if sh_voice.state=='idle' then p.fallback=true else p.request=sh_voice.request end
+    return false,sh_voice.confirmation_text()
+end
+
+function sh_voice.accept_confirmation(heard,confidence,words)
+    local p=sh_voice.pending
+    if not p then return sh_voice.confirm_result==true end
+    if sh_voice.confirm_result~=true or p.request~=sh_voice.request then return true end
+    if not sh_voice.confirmation_valid() then return true end
+    local text=sh_voice.normalize(heard)
+    if words==0 or confidence<setting.voice.sensitivity then sh_voice.rearm_confirmation();return true end
+    if text==u8'отмена' or text==u8'отбой' then sh_voice.clear_confirmation('Действие отменено')
+    elseif text==u8'подтверждаю' then sh_voice.confirm_pending()
+    else sh_voice.rearm_confirmation() end
+    return true
+end
+
+
+function sh_voice.defaults90_legacy()
+    local commands={
+        {id='pause',title=u8'Пауза',enabled=true,phrases={u8'пауза',u8'останови музыку'},action={type='pause',args={}}},
+        {id='resume',title=u8'Продолжить музыку',enabled=true,phrases={u8'продолжить музыку',u8'продолжи музыку'},action={type='resume',args={}}},
+        {id='next',title=u8'Следующий трек',enabled=true,phrases={u8'следующий трек',u8'следующая песня'},action={type='next',args={}}},
+        {id='back',title=u8'Предыдущий трек',enabled=true,phrases={u8'предыдущий трек',u8'предыдущая песня'},action={type='back',args={}}},
+        {id='louder',title=u8'Громче',enabled=true,phrases={u8'громче',u8'сделай громче'},action={type='louder',args={}}},
+        {id='quieter',title=u8'Тише',enabled=true,phrases={u8'тише',u8'сделай тише'},action={type='quieter',args={}}},
+        {id='mute',title=u8'Выключить звук',enabled=true,phrases={u8'выключить звук',u8'выключи звук'},action={type='mute',args={}}},
+        {id='unmute',title=u8'Включить звук',enabled=true,phrases={u8'включить звук',u8'включи звук'},action={type='unmute',args={}}}
+    }
+    for _,number in ipairs(sh_voice.volume_number_words) do
+        commands[#commands+1]={id='volume_'..number[2],title=u8('Громкость '..number[2]..'%'),enabled=true,
+            phrases={u8'громкость '..number[1]..u8' процентов'},action={type='volume',args={value=number[2]/100}}}
+    end
+    for _,command in ipairs(commands) do command.section='music' end
+    return commands
+end
+
+
+function sh_voice.defaults90_normalize(text)
+    if type(text)~='string' then return '' end
+    text=text:gsub('\208\129','\208\181'):gsub('\209\145','\208\181')
+    text=text:gsub('\208[\144-\175]',function(ch)
+        local b=ch:byte(2)
+        return b<160 and string.char(208,b+32) or string.char(209,b-32)
+    end):lower()
+    text=text:gsub('[%z\1-\127\194-\244][\128-\191]*',function(ch)
+        if #ch==1 then return ch:match('[a-z0-9]') and ch or ' ' end
+        local a,b=ch:byte(1,2)
+        if #ch==2 and ((a==208 and b>=176 and b<=191) or (a==209 and b>=128 and b<=143)) then return ch end
+        return ' '
+    end)
+    return (text:gsub('%s+',' '):match('^%s*(.-)%s*$'))
+end
+
+
+function sh_voice.defaults90_extra()
+    -- Spoken aliases for the existing station names; no extra stations.
+    local spoken = {
+        record={'рекорд','мегамикс','пати двадцать четыре семь','фонк','гоп эф эм','руки вверх','дабстеп','биг хитс','органик','рашен хитс'},
+        radio={'европа плюс','ди эф эм','шансон','радио дача','дорожное','маяк','наше','лоу фай хип хоп','максимум','евродэнс девяностых'}
+    }
+    for _,command in ipairs({
+        {'music_now',u8'Что играет',{u8'что играет',u8'название трека'}},
+        {'repeat_on',u8'Включить повтор трека',{u8'включи повтор',u8'повторяй трек'}},
+        {'repeat_off',u8'Выключить повтор',{u8'выключи повтор'}},
+        {'music_stop',u8'Остановить музыку',{u8'выключи музыку',u8'останови воспроизведение'}},
+        {'music_play_first',u8'Включить музыку',{u8'включи музыку'}},
+        {'volume_max',u8'Максимальная громкость',{u8'громкость на максимум'},'volume_percent',{percent=100}},
+        {'volume_half',u8'Половина громкости',{u8'половина громкости'},'volume_percent',{percent=50}},
+        {'volume_min',u8'Минимальная громкость',{u8'минимальная громкость'},'volume_percent',{percent=10}},
+        {'seek_fwd',u8'Перемотать вперёд',{u8'перемотай на десять секунд вперёд'}},
+        {'seek_back',u8'Перемотать назад',{u8'перемотай на десять секунд назад'}},
+        {'mini_player_show',u8'Показать плеер',{u8'покажи плеер'}},
+        {'mini_player_hide',u8'Скрыть плеер',{u8'скрой плеер'}},
+        {'timer_after',u8'Таймер на N минут',{u8'таймер на {N} минут',u8'поставь таймер на {N} минут',u8'засеки {N} минут'},nil,{minutes=5}},
+        {'timer_hour',u8'Таймер на час',{u8'таймер на час'},'timer_after',{minutes=60}},
+        {'timer_half_hour',u8'Таймер на полчаса',{u8'на полчаса'},'timer_after',{minutes=30}},
+        {'timer_hour_half',u8'Таймер на полтора часа',{u8'на полтора часа'},'timer_after',{minutes=90}},
+        {'timer_at',u8'Таймер до времени',{u8'таймер до {H} часов',u8'таймер до {H} {M}'},nil,{hour=12,minute=0}},
+        {'timers_remaining',u8'Сколько до таймера',{u8'сколько осталось',u8'сколько до таймера'}},
+        {'timer_extend',u8'Добавить пять минут',{u8'добавь пять минут',u8'ещё пять минут'}},
+        {'timer_pause',u8'Приостановить таймер',{u8'таймер на паузу'}},
+        {'timer_resume',u8'Продолжить таймер',{u8'продолжи таймер'}},
+        {'timer_cancel',u8'Отменить таймер',{u8'отмени таймер',u8'сбрось таймер'}},
+        {'timer_cancel_all',u8'Отменить все таймеры',{u8'отмени все таймеры'}},
+        {'payday_remaining',u8'Сколько до PayDay',{u8'когда пейдей',u8'сколько до зарплаты'}},
+        {'reminder_after',u8'Напоминание через N минут',{u8'напомни через {N} минут'},nil,{minutes=5}}
+    }) do
+        sh_voice.add_default({id=command[1],title=command[2],enabled=true,phrases=command[3],action={type=command[4] or command[1],args=command[5] or {}}})
+    end
+    for _,group in ipairs({'record','radio'}) do
+        for index,name in ipairs(sh_ui.radio_names[group]) do
+            local phrases = {u8('включи радио '..name)}
+            local alias = u8('включи радио '..spoken[group][index])
+            if sh_voice.defaults90_normalize(alias) ~= sh_voice.defaults90_normalize(phrases[1]) then phrases[#phrases+1]=alias end
+            sh_voice.add_default({id='radio_'..group..'_'..index,title=u8('Радио '..name),enabled=true,phrases=phrases,action={type='radio_station',args={station=group..'_'..index}}})
+        end
+    end
+end
+
+
+function sh_voice.defaults90_commands()
+    local saved=sh_voice.extra_defaults
+    sh_voice.extra_defaults={}
+    sh_voice.defaults90_extra()
+    local out=sh_voice.defaults90_legacy()
+    for _,command in ipairs(sh_voice.extra_defaults) do out[#out+1]=command end
+    sh_voice.extra_defaults=saved
+    for _,command in ipairs(out) do
+        for i,phrase in ipairs(command.phrases) do
+            -- Preserve template spelling while freezing the old ordinary normalizer.
+            local text=phrase:gsub('{([A-Za-z]+)}',function(slot)return ' shvoiceslot'..slot:lower()..' 'end)
+            text=sh_voice.defaults90_normalize(text)
+            command.phrases[i]=text:gsub('shvoiceslot([a-z]+)',function(slot)return '{'..slot:upper()..'}'end)
+        end
+    end
+    return out
+end
+
+
+function sh_voice.same_default_value(a,b)
+    if type(a)~=type(b) then return false end
+    if type(a)~='table' then return a==b end
+    for k,v in pairs(a) do if not sh_voice.same_default_value(v,b[k]) then return false end end
+    for k in pairs(b) do if a[k]==nil then return false end end
+    return true
+end
+
+
+function sh_voice.template_estimate(phrase,action,args)
+    local slots,problem=sh_voice.template_slots(phrase,action)
+    if not slots then return nil,problem end
+    local count,has_h,has_m=1,false,false
+    for _,slot in ipairs(slots) do
+        count=count*#sh_voice.slot_variants(slot,action,args)
+        has_h=has_h or slot=='H';has_m=has_m or slot=='M'
+    end
+    if has_h and has_m then count=count/2 end
+    return count
+end
+
+
+function sh_voice.migrate_defaults90()
+    local c=setting.voice
+    c.deleted_defaults=type(c.deleted_defaults)=='table' and c.deleted_defaults or {}
+    if c.defaults_version==90 then return false end
+    local known={};for _,command in ipairs(sh_voice.default_commands()) do known[command.id]=true end
+    local present={};for _,command in ipairs(c.commands) do
+        present[command.id]=true
+        if command.builtin==nil and known[command.id] then command.builtin=true end
+    end
+    -- Older releases did not record removals: infer only the old, known built-ins.
+    if c.defaults_version==nil then for _,command in ipairs(sh_voice.legacy_defaults()) do
+        if not present[command.id] then c.deleted_defaults[command.id]=true end
+    end end
+    c.defaults_skipped=c.defaults_skipped or {}
+    local original_catalog=sh_voice.catalog_for(c.commands)
+    local owners=sh_voice.copy(original_catalog.owners)
+    for _,item in ipairs(original_catalog.deferred) do
+        for _,entry in ipairs(sh_voice.expand_template(item.phrase,sh_voice.actions[item.command.action.type],nil,item.command.action.args) or {}) do owners[entry.text]=true end
+    end
+    for _,command in ipairs(sh_voice.extra_defaults) do
+        if not present[command.id] and not c.deleted_defaults[command.id] and #c.commands<160 then
+            local validated,errors=sh_voice.validate_commands({command})
+            for _,phrase in ipairs(command.phrases) do
+                local entries=sh_voice.expand_template(phrase,sh_voice.actions[command.action.type],nil,command.action.args)
+                for _,entry in ipairs(entries or {}) do if owners[entry.text] then errors[#errors+1]='Фраза уже назначена пользователем';break end end
+            end
+            if #errors==0 then
+                c.commands[#c.commands+1]=validated[1];present[command.id]=true
+                for _,phrase in ipairs(command.phrases) do for _,entry in ipairs(sh_voice.expand_template(phrase,sh_voice.actions[command.action.type],nil,command.action.args)) do owners[entry.text]={[command.id]=true} end end
+            else c.defaults_skipped[command.id]=errors[1] end
+        end
+    end
+    c.defaults_version=90;return true
+end
+
+
+function sh_voice.current_grammar_limit()
+    local value=setting.voice and tonumber(setting.voice.grammar_budget) or 800
+    if not value or value~=value or value==math.huge or value==-math.huge then value=800 end
+    return math.max(800,math.min(1500,math.floor(value)))
+end
+
+
+function sh_voice.grammar_dictionary()
+    -- The existing loader is cached; no file I/O is repeated for a loaded/missing dictionary.
+    if sh_voice.vocabulary==nil and sh_voice.root then sh_voice.vocabulary_warnings({}) end
+    return type(sh_voice.vocabulary)=='table' and not sh_voice.dictionary_truncated and sh_voice.vocabulary or nil
+end
+
+
+function sh_voice.grammar_word_allowed(text,dictionary)
+    if not dictionary then return true end
+    for word in text:gmatch('%S+') do if not dictionary[word] then return false end end
+    return true
+end
+
+
+function sh_voice.grammar_budget_settings(y)
+    local current=sh_voice.current_grammar_limit()
+    new_draw(y,48)
+    gui.Text(26,y+16,'Бюджет грамматики',font[3])
+    local value=gui.SliderBar('##SHVoiceGrammarBudget',current,800,1500,175,{360,y+8.5})
+    value=math.max(800,math.min(1500,math.floor(value+.5)))
+    if value~=current then
+        setting.voice.grammar_budget=value
+        sh_voice.commands_changed();sh_voice.grammar_budget_dirty=true
+    end
+    sh_voice.center_text(557,y+24,tostring(value),font[3])
+    if sh_voice.grammar_budget_dirty and not imgui.IsAnyItemActive() then save();sh_voice.grammar_budget_dirty=nil end
+    return y+60
+end
