@@ -1,3 +1,8 @@
+script_name('State Helper')
+script_version('3.5.7')
+script_properties('work-in-pause')
+
+local function sh_bootstrap()
 local math = math
 
 script_name('State Helper')
@@ -48001,4 +48006,13 @@ function sh_voice.grammar_budget_settings(y)
     sh_voice.center_text(557,y+24,tostring(value),font[3])
     if sh_voice.grammar_budget_dirty and not imgui.IsAnyItemActive() then save();sh_voice.grammar_budget_dirty=nil end
     return y+60
+end
+
+return main
+end
+
+function main()
+    wait(1500)
+    local entry = sh_bootstrap()
+    if type(entry) == 'function' then entry() end
 end
