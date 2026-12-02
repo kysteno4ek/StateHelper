@@ -2,6 +2,7 @@
     "version": "3.5.7",
     "size": 1908,
     "text": "Внеплановая версия с изменениями",
-    "size_bytes": 1953188,
-    "sha256": "7181950ed61c957ea2cd994942352ec866b7ca5f8e69fbfdafca126687c98e4a"
+    "size_bytes": 1953620,
+    "sha256": "48ec3e2c5e096e6ad02fb10e114c8ef0617eceb14947326f6ec94ca0b19fb269",
+    "artifact_commit": "91f1b0a96feb838425fb129df3406c7ea089ff85"
 }
