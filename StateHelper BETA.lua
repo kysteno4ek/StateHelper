@@ -215,12 +215,33 @@ do
    end
   end
  end
+ local initialize = imgui.OnInitialize
+ imgui.OnInitialize = function(callback)
+  return initialize(function(...)
+   local ok, problem = pcall(callback, ...)
+   if not ok then
+    print('[SH-Startup] renderer initialization failed: ' .. tostring(problem))
+    error(problem, 0)
+   end
+  end)
+ end
  local onframe = imgui.OnFrame
  imgui.OnFrame = function(cond, ...)
   local n, args = select('#', ...), {...}
   if type(args[n]) == 'function' then args[n] = guard(args[n]) end
   return onframe(function(...)
-   return sh_resource and sh_resource.fonts_ready() and cond(...)
+   if not (sh_resource and sh_resource.runtime_ready and sh_resource.fonts_ready()) then return false end
+   local ok, result = pcall(cond, ...)
+   if not ok then
+    local message = tostring(result)
+    local now = os.clock()
+    if not g.errors[message] or now - g.errors[message] > 5 then
+     g.errors[message] = now
+     print('[SH-Startup] frame condition failed: ' .. message)
+    end
+    return false
+   end
+   return result
   end, unpack(args, 1, n))
  end
 end
@@ -3671,6 +3692,7 @@ function sh_audit.members_color(key)
 end
 
 function main()
+	sh_resource.runtime_ready = false
 	repeat wait(300) until isSampAvailable()
 	reset_state()
 	create_folder('Police', 'для полиции')
@@ -4455,7 +4477,13 @@ end
 	sh_roleplay.bind_commands()
     sh_voice.register_command()
 	sh_usage_start()
+	sh_resource.runtime_ready = true
 	while true do wait(0)
+        if sh_resource.reload_at and os.clock() >= sh_resource.reload_at then
+            sh_resource.reload_at = nil
+            scr:reload()
+            return
+        end
         sh_voice.tick()
         sh_ui.input_sync_tick()
         sh_ui.main_cursor_restore_tick()
@@ -33797,6 +33825,7 @@ function check_and_correct(variable)
 end
 
 function onWindowMessage(msg, wparam, lparam)
+    if not sh_resource.runtime_ready then return end
     if msg==0x0007 or msg==0x0006 or msg==0x0051 then
         sh_ui.input_sync_at=nil
         if sh_ui.clock_hud then sh_ui.clock_hud.next_input=nil end
@@ -37062,7 +37091,7 @@ function update_download()
 		windows.main[0] = false
 		if setting.first_start then sh_audit.complete_setup(false) end
 		showCursor(false)
-		scr:reload()
+		sh_resource.reload_at = os.clock() + 1.5
 		end)
 end
 function apply_settings(name_file, description_file, array_arg)
