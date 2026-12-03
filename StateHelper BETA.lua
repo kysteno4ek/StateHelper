@@ -1,5 +1,5 @@
 script_name('State Helper')
-script_version('3.5.7')
+script_version('3.5.8')
 script_properties('work-in-pause')
 
 local function sh_bootstrap()
@@ -8,7 +8,7 @@ local math = math
 script_name('State Helper')
 script_authors('Kane')
 script_description('Script for employees of state organizations on the Arizona Role Playing Game')
-script_version('3.5.7')
+script_version('3.5.8')
 script_properties('work-in-pause')
 
 local ffi = require 'ffi'
@@ -375,44 +375,67 @@ function sh_resource.read_bounded(path, max_size)
 end
 
 function sh_resource.fetch(url, path, max_size, timeout, complete, progress)
-	sh_resource.sequence = sh_resource.sequence + 1
-	local staged = path .. '.download-' .. os.time() .. '-' .. sh_resource.sequence
-	local finished = false
-	local function finish(id, data, reason, p1, p2)
-		if finished then return end
-		finished = true
-		local ok, problem = pcall(complete, id, data, staged, reason, p1, p2)
-		os.remove(staged)
-		if not ok then print('[SH Download] Completion failed: ' .. tostring(problem)) end
-	end
-	local ok, id = pcall(downloadUrlToFile, url, staged, function(id, status, p1, p2)
-		if finished then
-			if status == dlstatus.STATUS_ENDDOWNLOADDATA or status == dlstatus.STATUSEX_ENDDOWNLOAD
-				or status == dlstatus.STATUS_DOWNLOAD_ERROR then os.remove(staged) end
-			return
-		end
-		if status == dlstatus.STATUS_DOWNLOAD_ERROR then
-			finish(id, nil, 'download error', p1, p2)
-		elseif status == dlstatus.STATUS_ENDDOWNLOADDATA or status == dlstatus.STATUSEX_ENDDOWNLOAD then
-			local data = sh_resource.read_bounded(staged, max_size)
-			if data then
-				finish(id, data, nil, p1, p2)
-			elseif status == dlstatus.STATUSEX_ENDDOWNLOAD then
-				finish(id, nil, 'file missing, empty or too large', p1, p2)
-			end
-		elseif progress then
-			progress(id, status, p1, p2)
-		end
-	end)
-	if not ok or not id or id == 0 then
-		finish(nil, nil, ok and 'download did not start' or tostring(id))
-	elseif not finished then
-		lua_thread.create(function()
-			wait(timeout)
-			finish(id, nil, 'timeout')
-		end)
-	end
-	return ok and id or nil
+    sh_resource.sequence = sh_resource.sequence + 1
+    local staged = path .. '.download-' .. os.time() .. '-' .. sh_resource.sequence
+    local finished, queued, terminal = false, false, false
+    local terminal_error
+    local function finish(id, reason, p1, p2)
+        if finished or queued then return end
+        queued = true
+        -- Native download callbacks must return before reading/installing files or
+        -- starting another download from the consumer's completion handler.
+        lua_thread.create(function()
+            wait(0)
+            local data
+            if not reason then
+                -- Some MoonLoader builds also send the final worker event; allow
+                -- it to arrive, without requiring that optional event forever.
+                for _ = 1, 10 do
+                    if terminal or terminal_error then break end
+                    wait(20)
+                end
+                if not terminal_error then
+                    for attempt = 1, 3 do
+                        data = sh_resource.read_bounded(staged, max_size)
+                        if data then break end
+                        if attempt < 3 then wait(50) end
+                    end
+                end
+            end
+            reason = reason or terminal_error or (not data and 'file missing, empty or too large' or nil)
+            finished = true
+            local ok, problem = pcall(complete, id, data, staged, reason, p1, p2)
+            os.remove(staged)
+            if not ok then print('[SH Download] Completion failed: ' .. tostring(problem)) end
+        end)
+    end
+    local ok, id = pcall(downloadUrlToFile, url, staged, function(id, status, p1, p2)
+        local final = status == dlstatus.STATUSEX_ENDDOWNLOAD or status == dlstatus.STATUS_DOWNLOAD_ERROR
+        if final then terminal = true end
+        if status == dlstatus.STATUS_DOWNLOAD_ERROR then terminal_error = 'download error' end
+        if finished then
+            if final or status == dlstatus.STATUS_ENDDOWNLOADDATA then
+                lua_thread.create(function() wait(0); os.remove(staged) end)
+            end
+            return
+        end
+        if status == dlstatus.STATUS_DOWNLOAD_ERROR then
+            finish(id, terminal_error, p1, p2)
+        elseif status == dlstatus.STATUS_ENDDOWNLOADDATA or status == dlstatus.STATUSEX_ENDDOWNLOAD then
+            finish(id, nil, p1, p2)
+        elseif progress then
+            progress(id, status, p1, p2)
+        end
+    end)
+    if not ok or not id or id == 0 then
+        finish(nil, ok and 'download did not start' or tostring(id))
+    elseif not finished then
+        lua_thread.create(function()
+            wait(timeout)
+            finish(id, 'timeout')
+        end)
+    end
+    return ok and id or nil
 end
 
 function sh_resource.download(url, path, callback, validate)
@@ -47050,32 +47073,12 @@ function sh_audit.police_update_target(state, kind, server_name, manifest)
         entry, manifest and manifest.revision, 'data/' .. kind .. '/' .. server_name .. '.json'
 end
 
-function sh_audit.police_update_health(state)
-    local now = os.time()
-    if now < (state.health_due or 0) then return end
-    state.health_due = now + 30
-    for _, kind in ipairs({'AutoSu', 'AutoTicket', 'TenCodes'}) do
-        local enabled = (kind == 'AutoSu' and setting.police_settings.smart_su)
-            or (kind == 'AutoTicket' and setting.police_settings.smart_ticket)
-            or (kind == 'TenCodes' and setting.police_settings.ten_code)
-        if enabled then
-            local path, _, _, validate = sh_audit.police_update_target(state, kind, s_na)
-            local data = sh_resource.read_bounded(path, 2 * 1024 * 1024)
-            if not data or not validate(data) then
-                if kind == 'TenCodes' and sh_audit.reload_ten_codes then sh_audit.reload_ten_codes() end
-                if (state.failures[s_na] or 0) == 0 then state.due[s_na] = 0 end
-            end
-        end
-    end
-end
-
 function sh_audit.police_update_server_changed()
     local state = sh_audit.police_update_state()
     if state.job and state.job.server ~= s_na then
-        state.due[state.job.server] = 0
+        state.checked[state.job.server] = nil
         state.job = nil -- Invalidate callbacks; fetch cleans its own temporary file.
     end
-    if s_na and s_na ~= '' then state.due[s_na], state.health_due = 0, 0 end
 end
 
 -- Police databases have an independent, commit-pinned update catalogue.
@@ -47083,7 +47086,7 @@ function sh_audit.police_update_state()
     if sh_audit.police_updates then return sh_audit.police_updates end
     local root = dir .. '/State Helper/Police/'
     if not doesDirectoryExist(root) then createDirectory(root) end
-    local state = {root = root, records = {}, due = {}, failures = {}, warned = {}}
+    local state = {root = root, records = {}, checked = {}}
     local raw = sh_resource.read_bounded(root .. '.updates.json', 128 * 1024)
     if raw then
         local ok, decoded = pcall(json.decode, raw)
@@ -47148,14 +47151,8 @@ function sh_audit.police_update_finish(job)
     local state = sh_audit.police_update_state()
     if state.job ~= job then return end
     state.job = nil
-    if #job.errors > 0 then
-        state.failures[job.server] = (state.failures[job.server] or 0) + 1
-        local delay = ({60, 300, 900})[state.failures[job.server]] or 3600
-        state.due[job.server] = os.time() + delay
-    else
-        state.failures[job.server] = 0
-    end
-    if not state.due[job.server] or #job.errors == 0 then state.due[job.server] = os.time() + 3600 end
+    if #job.errors > 0 then print('[SH Police Update] ' .. job.server .. ': ' .. table.concat(job.errors, '; ')) end
+    if not job.manual then return end
     if s_na ~= job.server then return end
     if #job.updated > 0 then
         local text = 'Обновлены базы для ' .. job.server .. ': ' .. table.concat(job.updated, ', ') .. '.'
@@ -47165,20 +47162,11 @@ function sh_audit.police_update_finish(job)
         sh_audit.police_update_notice('success', text)
     end
     if #job.protected > 0 then
-        local key = table.concat(job.protected, '|') .. job.server
-        if job.manual or not state.warned[key] or os.time() - state.warned[key] >= 3600 then
-            state.warned[key] = os.time()
-            sh_audit.police_update_notice('warning', table.concat(job.protected, ' и ')
-                .. ': обнаружены свои изменения. Автообновление этих файлов пропущено.')
-        end
+        sh_audit.police_update_notice('warning', table.concat(job.protected, ' и ')
+            .. ': обнаружены свои изменения. Автообновление этих файлов пропущено.')
     end
     if #job.errors > 0 then
-        print('[SH Police Update] ' .. job.server .. ': ' .. table.concat(job.errors, '; '))
-        local key = 'error:' .. job.server
-        if job.manual or (job.missing and (not state.warned[key] or os.time() - state.warned[key] >= 3600)) then
-            state.warned[key] = os.time()
-            sh_audit.police_update_notice('warning', 'Не удалось обновить базы полиции. Существующие файлы сохранены; проверка повторится позже.')
-        end
+        sh_audit.police_update_notice('warning', 'Не удалось обновить базы полиции. Существующие файлы сохранены.')
     elseif job.manual and #job.updated == 0 and #job.protected == 0 then
         sh_audit.police_update_notice('info', 'Базы полиции для ' .. job.server .. ' актуальны.')
     end
@@ -47267,14 +47255,11 @@ function sh_audit.police_update_check(manual)
         if state.job.server == s_na then state.job.manual = state.job.manual or manual end
         return false
     end
-    local kinds = {}
-    if manual or setting.police_settings.smart_su then kinds[#kinds + 1] = 'AutoSu' end
-    if manual or setting.police_settings.smart_ticket then kinds[#kinds + 1] = 'AutoTicket' end
-    if manual or setting.police_settings.ten_code then kinds[#kinds + 1] = 'TenCodes' end
-    if #kinds == 0 then return false end
+    if not manual and state.checked[s_na] then return false end
+    local kinds = {'AutoSu', 'AutoTicket', 'TenCodes'}
     local job = {server = s_na, manual = manual, kinds = kinds, index = 0, updated = {}, errors = {}, protected = {}, deadline = os.time() + 150}
     state.job = job
-    state.due[s_na] = os.time() + 3600
+    state.checked[s_na] = true
     local url = 'https://raw.githubusercontent.com/kysteno4ek/StateHelper/beta/data/police-manifest.json?check=' .. os.time()
     sh_resource.fetch(url, state.root .. '.manifest', 128 * 1024, 30000, function(id, data, staged, reason)
         if state.job ~= job then return end
@@ -47303,20 +47288,16 @@ function sh_audit.police_update_tick()
     if not setting or not setting.police_settings or not tonumber(setting.org)
         or setting.org < 11 or setting.org > 15 or not s_na or s_na == '' then return end
     local state = sh_audit.police_update_state()
-    if not state.job then
-        sh_audit.police_update_health(state)
-        if os.time() >= (state.due[s_na] or 0) then sh_audit.police_update_check(false) end
-    end
+    if not state.job and not state.checked[s_na] then sh_audit.police_update_check(false) end
 end
 
 function sh_audit.police_update_settings(y)
     new_draw(y, 53)
-    gui.Text(26, y + 9, 'Базы УК, АК и Ten-Codes', font[3])
-    gui.TextInfo({26, y + 28}, {'Автоматическая проверка раз в час.'})
+    gui.Text(26, y + 19, 'Базы УК, АК и Ten-Codes', font[3])
     local state = sh_audit.police_updates
     local disabled
     if state and state.job then disabled = false end
-    if gui.Button(u8'Проверить обновления##police_update', {381, y + 10}, {200, 25}, disabled) then
+    if gui.Button(u8'Проверить обновления##police_update', {381, y + 14}, {200, 25}, disabled) then
         if not state or not state.job then sh_audit.police_update_check(true) end
     end
 end
@@ -47325,7 +47306,7 @@ function sh_audit.download_police_db(kind, label)
     -- All initial downloads and refreshes share one verified catalogue and queue.
     local state = sh_audit.police_update_state()
     if s_na and sh_audit.read_police_db(state.root .. kind .. '/' .. s_na .. '.json') then return end
-    if not state.job and s_na and os.time() >= (state.due[s_na] or 0) then sh_audit.police_update_check(false) end
+    if not state.job and s_na and s_na ~= '' and not state.checked[s_na] then sh_audit.police_update_check(false) end
 end
 
 function sh_audit.server_detect(address)
