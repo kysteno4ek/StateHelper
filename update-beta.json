@@ -1,8 +1,8 @@
 {
-    "version": "3.5.7",
-    "size": 1909,
-    "text": "Внеплановая версия с изменениями",
-    "size_bytes": 1953888,
-    "sha256": "16ee99aa07e1d50345d010457f890a61b3be5cebddc1f6a2ce86b04408f43cac",
-    "artifact_commit": "067b2a95b6b2c113d7bea1da1f3cbca8c97cf0be"
+    "version": "3.5.8",
+    "size": 1908,
+    "text": "Правка скачиваний статей и розыска",
+    "size_bytes": 1953005,
+    "sha256": "ab96f18a91684feeb1a23f0c00221534c47b5363e35b7561a9b6844b03bd0ae7",
+    "artifact_commit": "d6551c0cab4b3f9799cb548e431ee663b9e1ab79"
 }
