@@ -1,0 +1,5 @@
+StateHelper: notification sound choices.
+sh-notice-pop.wav : “Notification Sound 1” by deadrobotmusic, CC0, https://freesound.org/people/deadrobotmusic/sounds/750607/
+sh-notice-019.mp3 : “New Notification 019” by Universfield, Pixabay Content License, https://pixabay.com/sound-effects/film-special-effects-new-notification-019-363747/
+sh-notice-warning.mp3 : “Warning Notification” by Universfield, Pixabay Content License, https://pixabay.com/sound-effects/film-special-effects-warning-notification-199277/
+Source recordings supplied by the user. They are notification resources for StateHelper, not a standalone sound library.
